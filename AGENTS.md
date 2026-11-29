@@ -51,7 +51,7 @@ Do not optimize for enterprise-scale benchmarks, architectural sophistication, o
 
 ## Task management
 
-Follow the shared [TASK_MANAGEMENT.md](https://github.com/Ed1ch/Agent-Policies/blob/8d35d947f4182425cd2d29abc4ab252d3837a33b/TASK_MANAGEMENT.md) policy in Agent-Policies for GitHub issues, board updates, priorities and acceptance.
+Follow the shared [TASK_MANAGEMENT.md](https://github.com/Ed1ch/Agent-Policies/blob/main/TASK_MANAGEMENT.md) policy in Agent-Policies for GitHub issues, board updates, priorities and acceptance. Use the current `main` version unless the owner explicitly pins another revision in the project README.
 
 - Issues: [Ed1ch/Zanevka-newsbot](https://github.com/Ed1ch/Zanevka-newsbot/issues).
 - Board: [GitHub Projects #2](https://github.com/users/Ed1ch/projects/2).
