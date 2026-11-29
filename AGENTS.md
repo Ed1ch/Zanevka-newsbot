@@ -49,6 +49,15 @@ The project succeeds when the agreed functionality works reliably in the target 
 
 Do not optimize for enterprise-scale benchmarks, architectural sophistication, or technology adoption as goals in themselves.
 
+## Task management
+
+Follow the shared [TASK_MANAGEMENT.md](https://github.com/Ed1ch/Agent-Policies/blob/8d35d947f4182425cd2d29abc4ab252d3837a33b/TASK_MANAGEMENT.md) policy in Agent-Policies for GitHub issues, board updates, priorities and acceptance.
+
+- Issues: [Ed1ch/Zanevka-newsbot](https://github.com/Ed1ch/Zanevka-newsbot/issues).
+- Board: [GitHub Projects #2](https://github.com/users/Ed1ch/projects/2).
+- Status mapping: Idea = `Backlog`; Planned = `Ready`; In progress = `In progress`; Acceptance = `In review`; Accepted = `Done`.
+- Priority mapping: high = `P0`, medium = `P1`, low = `P2`.
+
 ## Development workflow
 
 For non-trivial changes use **PLAN -> PATCH -> REVIEW**.
