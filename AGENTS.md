@@ -55,8 +55,8 @@ Follow the shared [TASK_MANAGEMENT.md](https://github.com/Ed1ch/CAP/blob/main/TA
 
 - Issues: [Ed1ch/Zanevka-newsbot](https://github.com/Ed1ch/Zanevka-newsbot/issues).
 - Board: [GitHub Projects #2](https://github.com/users/Ed1ch/projects/2).
-- Status mapping: Idea = `Backlog`; Planned = `Ready`; In progress = `In progress`; Acceptance = `In review`; Accepted = `Done`.
-- Priority mapping: high = `P0`, medium = `P1`, low = `P2`.
+- Status mapping: Idea = `Идея`; Planned = `Запланировано`; In progress = `В работе`; Acceptance = `На приемке`; Accepted = `Готово`.
+- Priority mapping: high = `Высокий`, medium = `Средний`, low = `Низкий`.
 
 ## Development workflow
 
