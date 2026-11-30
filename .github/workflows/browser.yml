@@ -1,0 +1,61 @@
+name: Browser checks
+on:
+  push:
+    paths:
+      - 'webui/**'
+      - 'webui_server.py'
+      - 'newsbot_cron.py'
+      - 'prelaunch.py'
+      - 'log.py'
+      - 'config.example.py'
+      - 'webui_server.example.json'
+      - 'requirements.txt'
+      - 'probe/check_webui_*.py'
+      - 'probe/serve_webui_fixture.py'
+      - 'probe/offline_config.py'
+      - '.github/workflows/browser.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Dependencies
+        run: |
+          python -m pip install -r requirements.txt playwright
+          python -m playwright install --with-deps chromium
+      - name: Browser fixture and checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          chromium=$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
+          fixture_log=$(mktemp)
+          python -u probe/serve_webui_fixture.py --prefix /newsbot --port 18081 >"$fixture_log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true; wait "$fixture_pid" 2>/dev/null || true; cat "$fixture_log"; rm -f "$fixture_log"' EXIT
+          url=http://127.0.0.1:18081/newsbot/
+          for attempt in {1..30}; do
+            kill -0 "$fixture_pid"
+            if curl --silent --fail --max-time 2 "${url}login" >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --silent --fail --max-time 5 "${url}login" >/dev/null
+          root=$(python -c 'import json,sys; print(json.loads(open(sys.argv[1], encoding="utf-8").readline())["root"])' "$fixture_log")
+          python probe/check_webui_browser.py --fixture-root "$root" --url "$url" --chromium "$chromium"
+          python probe/check_webui_journal.py --chromium "$chromium"
