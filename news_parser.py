@@ -6,6 +6,7 @@ import tempfile
 
 from docx import Document
 from io import BytesIO
+from lxml import html as lxml_html
 
 from eml_parser import save_image
 
@@ -242,30 +243,27 @@ def html_to_plain_text(html_content):
 
 def extract_title_and_content(data):
     """
-    Получает title из первого непустого абзаца DOCX,
-    а остальной документ конвертирует Pandoc в HTML.
+    Получает title из первой непустой строки DOCX (Enter или Shift+Enter)
+    и конвертирует документ Pandoc в HTML.
     """
 
     document = Document(
         BytesIO(data)
     )
 
-    paragraphs = [
-        paragraph.text.strip()
+    lines = [
+        line.strip()
         for paragraph in document.paragraphs
-        if paragraph.text.strip()
+        for line in paragraph.text.splitlines()
+        if line.strip()
     ]
 
-    if not paragraphs:
+    if not lines:
         raise ValueError(
             "Документ не содержит текста."
         )
 
-    title = re.sub(
-        r"\s+",
-        " ",
-        paragraphs[0]
-    ).strip()
+    title = normalize_html_whitespace(lines[0])
 
     html_content = convert_docx_to_html(data)
 
@@ -346,6 +344,80 @@ def build_excerpt(html_content):
     return plain_content
 
 
+def _html_line_parts(element):
+    """Текстовые фрагменты и структурные переносы в порядке чтения."""
+    if element.text:
+        yield element.text
+    for child in element:
+        if child.tag == "br":
+            yield child
+        elif child.tag in ("img", "svg", "math", "object", "iframe", "video", "audio"):
+            # Не считать нетекстовое содержимое пустым разделителем.
+            yield "\ufffc"
+        else:
+            yield from _html_line_parts(child)
+        if child.tail:
+            yield child.tail
+
+
+def remove_html_title(html_content, title):
+    """Удаляет первую непустую строку, сохраняя HTML после её границы."""
+    root = lxml_html.fragment_fromstring(html_content, create_parent="div")
+    if (root.text or "").strip():
+        raise ValueError("Не удалось сопоставить заголовок с HTML.")
+
+    for block in list(root):
+        if block.tag not in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
+            raise ValueError("Не удалось сопоставить заголовок с HTML.")
+
+        parts = []
+        boundary = None
+        for part in _html_line_parts(block):
+            if isinstance(part, str):
+                if boundary is None:
+                    parts.append(part)
+                elif part.strip():
+                    break
+            elif boundary is not None or "".join(parts).strip():
+                # Захватываем также пустые строки между заголовком и телом.
+                boundary = part
+            else:
+                parts.clear()
+
+        first_line = normalize_html_whitespace("".join(parts))
+        if not first_line:
+            root.remove(block)
+            continue
+        if first_line != title:
+            raise ValueError("Не удалось сопоставить заголовок с HTML.")
+
+        if boundary is None:
+            root.remove(block)
+        else:
+            # Удаляем префикс до br, но сохраняем его предков и хвосты:
+            # перенос может быть внутри strong/em/a, продолжающихся в теле.
+            ancestors = list(boundary.iterancestors())
+            node = boundary
+            while node is not block:
+                parent = node.getparent()
+                parent.text = None
+                for sibling in list(parent)[:parent.index(node)]:
+                    parent.remove(sibling)
+                node = parent
+            boundary.drop_tag()
+            for ancestor in ancestors:
+                if ancestor is block:
+                    break
+                if not len(ancestor) and not (ancestor.text or "").strip():
+                    ancestor.drop_tag()
+            if not len(block) and not (block.text or "").strip():
+                root.remove(block)
+
+        return "".join(lxml_html.tostring(child, encoding="unicode") for child in root)
+
+    raise ValueError("Не удалось сопоставить заголовок с HTML.")
+
+
 def read_docx(data):
     """
     Возвращает title, HTML и excerpt.
@@ -355,16 +427,8 @@ def read_docx(data):
         data
     )
 
-    # Первый абзац уже является title.
-    # Убираем его из HTML-контента Pandoc,
-    # чтобы WordPress не дублировал заголовок.
-    html_content = re.sub(
-        r"^\s*<p>.*?</p>\s*",
-        "",
-        html_content,
-        count=1,
-        flags=re.IGNORECASE | re.DOTALL
-    )
+    # Удаляем только заголовок, а не весь первый абзац Word.
+    html_content = remove_html_title(html_content, title)
 
     if not html_content.strip():
         raise ValueError(
@@ -424,11 +488,14 @@ def build_news(documents, images):
 
     for document in documents:
 
-        parsed = read_docx(
-            document["data"]
-        )
-
         doc_filename = document["filename"]
+
+        try:
+            parsed = read_docx(
+                document["data"]
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Ошибка разбора DOCX {doc_filename}: {exc}") from exc
 
         doc_base = os.path.splitext(
             doc_filename
