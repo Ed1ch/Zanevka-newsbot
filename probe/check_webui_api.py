@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from offline_config import write_config
 import prelaunch
 import webui_server as api
 from werkzeug.security import generate_password_hash
@@ -33,11 +34,22 @@ class APIChecks(unittest.TestCase):
         self.root = Path(self.temp)
         self.flags = self.root / "flags"
         self.flags.mkdir()
-        shutil.copyfile(ROOT / "config.example.py", self.root / "config.py")
+        shutil.copyfile(ROOT / "config.example.py", self.root / "config.example.py")
+        write_config(self.root)
         shutil.copytree(ROOT / "webui", self.root / "webui")
         for name, value in {"FLAGS_DIR": self.flags, "LOCK_FILE": self.flags / ".main.lock",
                             "RUNNING_FILE": self.flags / ".newsbot.running"}.items():
             self.stack.enter_context(patch.object(prelaunch, name, value))
+        self.table = None
+        self.real_service_state = api.cron.service_state
+        self.service = self.stack.enter_context(patch.object(api.cron, "service_state", return_value="unknown"))
+        def crontab(option, data=None):
+            if option == "-l" and self.table is None:
+                return subprocess.CompletedProcess([], 1, b"", b"no crontab for fixture\n")
+            if option == "-":
+                self.table = data
+            return subprocess.CompletedProcess([], 0, self.table, b"")
+        self.stack.enter_context(patch.object(api.cron, "run_crontab", side_effect=crontab))
         self.cfg = {"username": "админ", "password_hash": HASH, "session_key": "a" * 64,
                     "external_https": False, "trusted_proxies": [], "prefix": "", "session_hours": 1}
         self.app = api.create_app(self.cfg, root=self.root, start_reader=False)
@@ -124,11 +136,11 @@ class APIChecks(unittest.TestCase):
         path.write_bytes(path.read_bytes() + b'\nEXTRA = 42 # keep this\n')
         initial = self.client.get("/api/settings").json
         self.assertNotIn("IMAP_PASSWORD", initial["values"])
-        self.assertNotIn("your_application_password", json.dumps(initial))
+        self.assertNotIn("offline-wp-secret", json.dumps(initial))
         response = self.mutation("/api/settings", {"revision":initial["revision"],
             "values":{"IMAP_PORT":1993,"IMAP_PASSWORD":"","WP_APP_PASSWORD":"new-offline-value"}}, "PUT")
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertIn('IMAP_PASSWORD = "YOUR_IMAP_PASSWORD"', path.read_text(encoding="utf-8-sig"))
+        self.assertIn('IMAP_PASSWORD = "offline-mail-secret"', path.read_text(encoding="utf-8-sig"))
         self.assertIn('EXTRA = 42 # keep this', path.read_text(encoding="utf-8-sig"))
         self.assertNotIn('new-offline-value', response.get_data(as_text=True))
         self.assertEqual(self.mutation("/api/settings", {"revision":initial["revision"],"values":{}}, "PUT").status_code, 409)
@@ -220,13 +232,18 @@ class APIChecks(unittest.TestCase):
 
     def test_schedule_windows_and_unknown_crontab(self):
         self.login()
-        with patch.object(api.shutil, "which", return_value=None):
-            result = self.mutation("/api/schedule", {"enabled":False}, "PUT")
-            self.assertEqual(result.status_code, 200)
-            self.assertTrue((self.flags / ".newsbot.disabled").exists())
-            self.assertEqual(result.json["task_state"], "unknown")
-            result = self.mutation("/api/schedule", {"enabled":True}, "PUT")
-            self.assertFalse((self.flags / ".newsbot.disabled").exists())
+        self.table = f"0 * * * * /bin/sh {self.root}/cron-newsbot.sh\n".encode()
+        result = self.mutation("/api/schedule", {"enabled":False}, "PUT")
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue((self.flags / ".newsbot.disabled").exists())
+        self.service.return_value = "stopped"
+        self.assertEqual(self.mutation("/api/schedule", {"enabled":True}, "PUT").status_code, 409)
+        self.assertTrue((self.flags / ".newsbot.disabled").exists())
+        self.assertTrue(self.client.get("/api/status").json["can_run"])
+        self.assertFalse(self.client.get("/api/cron").json["editable"])
+        self.service.return_value = "unknown"
+        result = self.mutation("/api/schedule", {"enabled":True}, "PUT")
+        self.assertEqual(result.status_code, 200)
         with patch.object(api.os, "name", "nt"):
             self.assertEqual(self.mutation("/api/schedule", {"enabled":True}, "PUT").status_code, 400)
         self.assertFalse((self.flags / ".newsbot.disabled").exists())
@@ -295,17 +312,187 @@ class APIChecks(unittest.TestCase):
         self.assertNotEqual(api.load_server_config(path)["session_key"], previous)
         with self.assertRaises(RuntimeError): api.admin_command(path)
 
-    def test_cron_exact_job_current_user_and_explicit_timezone(self):
+    def test_cron_recovery_preserves_other_bytes_and_semantics(self):
+        self.login()
+        command = f"/bin/sh {self.root}/cron-newsbot.sh".encode()
+        prefix = b"# admin\xff\nSHELL=/bin/sh\n0 0 * * * /opt/backup\n"
+        between = b"MAILTO=operator\n# retained\n"
+        original = prefix + b"0 * * * * " + command + b"\n" + between + b"5 7 * * * " + command + b"\n"
+        for raw, state in ((None, "absent"), (prefix, "missing"), (original, "duplicates")):
+            with self.subTest(state=state):
+                self.table = raw
+                schedule = self.client.get("/api/cron").json
+                self.assertEqual(schedule["task_state"], state)
+                self.assertTrue(schedule["editable"])
+                self.assertEqual(self.table, raw)
+                result = self.mutation("/api/cron", {"expression":"15 8-18 * * 1-5",
+                    "revision":schedule["revision"]}, "PUT")
+                self.assertEqual(result.status_code, 200, result.json)
+                self.assertTrue(result.json["changed"])
+                entry = b"15 8-18 * * 1-5 " + command + b"\n"
+                self.assertEqual(self.table, prefix + entry + between if state == "duplicates" else entry + (raw or b""))
+                self.assertEqual(result.json["schedule"]["task_state"], "present")
+                self.assertFalse(self.mutation("/api/cron", {"expression":"15 8-18 * * 1-5",
+                    "revision":result.json["schedule"]["revision"]}, "PUT").json["changed"])
+        self.assertFalse((self.flags / ".newsbot.disabled").exists())
+
+    def test_relative_launchers_block_creation_and_duplicate_cleanup(self):
+        self.login()
+        canonical = f"0 * * * * /bin/sh {self.root}/cron-newsbot.sh\n".encode()
+        for job in (
+            f"0 * * * * cd {self.root} && .venv/bin/python prelaunch.py",
+            f'@daily cd "{self.root}/"; python3 -u "./main.py"',
+            f"0 * * * * cd {self.root}/logs && python ../prelaunch.py",
+            f'PROJECT="{self.root}"\n0 * * * * cd "$PROJECT" && python ./prelaunch.py',
+            f"HOME={self.root}\n0 * * * * .venv/bin/python main.py",
+        ):
+            for existing in (b"", canonical * 2):
+                with self.subTest(job=job, duplicates=bool(existing)):
+                    before = existing + job.encode() + b"\n"
+                    self.table = before
+                    state = self.client.get("/api/cron").json
+                    self.assertEqual(state["task_state"], "ambiguous")
+                    self.assertFalse(state["editable"])
+                    result = self.mutation("/api/cron", {"revision":state["revision"],
+                                                         "expression":"0 */2 * * *"}, "PUT")
+                    self.assertEqual(result.status_code, 503)
+                    self.assertEqual(result.json["error"]["code"], "ambiguous")
+                    self.assertEqual(self.table, before)
+
+        unrelated = (f"# cd {self.root} && python prelaunch.py\n"
+                     f"0 * * * * cd {self.root}-other && python main.py\n"
+                     f"0 * * * * cd {self.root} && python maintenance.py\n"
+                     f"PROJECT={self.root}\nPROJECT=/elsewhere\n"
+                     '0 * * * * cd "$PROJECT" && python main.py\n').encode()
+        self.table = unrelated
+        state = self.client.get("/api/cron").json
+        self.assertEqual(state["task_state"], "missing")
+        result = self.mutation("/api/cron", {"revision":state["revision"], "expression":"0 * * * *"}, "PUT")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.table, canonical + unrelated)
+
+    def test_documented_vixie_fields(self):
+        self.login()
+        revision = self.client.get("/api/cron").json["revision"]
+        for expr in ("0 0 * jAn sUn", "59 0-23/3,22 1,15 1-12/2 0,2-4,7"):
+            response = self.mutation("/api/cron", {"revision":revision, "expression":expr}, "PUT")
+            self.assertEqual(response.status_code, 200, response.json)
+            revision = response.json["schedule"]["revision"]
+        before = self.table
+        for expr in ("0 0 * JAN-MAR *", "0 0 * JAN,mar *", "0 0 * JAN-3 *",
+                     "0 0 * * MON-FRI", "0 0 * * MON,WED,FRI", "0 0 * * 1,Fri",
+                     "0 0 * * MON/2", "0 0-6 * * 1-FRI/2", "0 4~7 * * *",
+                     "0 0 * * 5#2", "0 0 L * *", "0 * * janitor *", "0 *,1 * * *"):
+            with self.subTest(expr=expr):
+                response = self.mutation("/api/cron", {"revision":revision, "expression":expr}, "PUT")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json["error"]["code"], "syntax")
+                self.assertEqual(self.table, before)
+
+    def test_concurrent_edits_require_distinct_revisions(self):
+        from concurrent.futures import ThreadPoolExecutor
         control = self.ext["control"]
-        task = f'0 */2 * * * /bin/sh "{self.root}/cron-newsbot.sh"'
-        result = subprocess.CompletedProcess([], 0, "CRON_TZ=UTC\n" + task + "\n", "")
-        with patch.object(api.shutil, "which", return_value="/usr/bin/crontab"), patch.object(api.subprocess, "run", return_value=result) as run:
-            state = control.schedule(refresh=True)
-            self.assertEqual(state["task_state"], "present")
-            self.assertEqual(state["timezone"], "UTC")
-            self.assertEqual(run.call_args.args[0], ["/usr/bin/crontab", "-l"])
-            result.stdout = f'0 */2 * * * echo "{self.root}/cron-newsbot.sh"\n'
-            self.assertEqual(control.schedule(refresh=True)["task_state"], "missing")
+        revision = control.schedule(refresh=True)["revision"]
+        barrier = threading.Barrier(2)
+
+        def edit(value):
+            barrier.wait(timeout=3)
+            try:
+                return control.save_cron(value, revision)["schedule"]["expression"]
+            except api.cron.CronError as error:
+                return error.code
+
+        with ThreadPoolExecutor(2) as workers:
+            results = list(workers.map(edit, ["0 * * * *", "0 */2 * * *"]))
+        actual = control.schedule(refresh=True)
+        self.assertEqual(actual["task_state"], "present")
+        self.assertCountEqual(results, ["conflict", actual["expression"]])
+
+    def test_cron_errors_frequency_ownership_and_revisions(self):
+        self.login()
+        command = f"/bin/sh {self.root}/cron-newsbot.sh".encode()
+        for raw, state, allowed in [
+            (b"*/30 * * * * " + command, "frequency", True),
+            (b"0 24 * * * " + command, "syntax", True),
+            (b"0 8 * * MON-FRI " + command, "syntax", True),
+            (b"@daily " + command, "ambiguous", False),
+            (b"WRAPPER=" + command + b"\n0 * * * * $WRAPPER", "ambiguous", False),
+            (f"0 * * * * python {self.root}/prelaunch.py".encode(), "ambiguous", False),
+            (b"0 * * * * " + command + b" >>log", "ambiguous", False),
+            (b"CRON_TZ=UTC\n0 * * * * " + command, "ambiguous", False),
+        ]:
+            self.table = raw + b"\n"
+            snap = self.client.get("/api/cron").json
+            self.assertEqual((snap["task_state"],snap["editable"]), (state,allowed))
+            response = self.mutation("/api/cron", {"expression":"0 * * * *","revision":snap["revision"]}, "PUT")
+            self.assertEqual(response.status_code, 200 if allowed else 503)
+            if not allowed:
+                self.assertEqual(self.table, raw + b"\n")
+        revision = self.client.get("/api/cron").json["revision"]
+        for value in ["* * * * *", "*/30 * * * *", "0,30 * * * *", "60 * * * *", "0 24 * * *",
+                      "0 1 * JAN-FOO *", "30 * * * *\n", "FOO=bar", "0 * * * * command", "0 */0 * * *", "0 3/2 * * *"]:
+            with self.subTest(value=value):
+                self.assertEqual(self.mutation("/api/cron", {"expression":value, "revision":revision}, "PUT").status_code, 400)
+        self.table = b"# new\n"
+        data = {"expression":"0 * * * *","revision":revision}
+        self.assertEqual(self.mutation("/api/cron", data, "PUT").status_code, 409)
+        self.assertEqual(self.table, b"# new\n")
+        data["revision"] = self.client.get("/api/cron").json["revision"]
+        self.assertEqual(self.mutation("/api/cron", data, "PUT", token="bad").status_code, 403)
+        self.assertEqual(self.mutation("/api/cron", data | {"command":"extra"}, "PUT").status_code, 400)
+        with patch.object(api.cron, "read_table", side_effect=[self.table, b"# external edit\n", self.table]):
+            self.assertEqual(self.mutation("/api/cron", data, "PUT").status_code, 409)
+        with patch.object(api.cron, "run_crontab", return_value=subprocess.CompletedProcess([], 1)):
+            with patch.object(api.cron, "read_table", return_value=self.table):
+                self.assertEqual(self.mutation("/api/cron", data, "PUT").json["error"]["code"], "write_failed")
+        self.assertEqual(self.table, b"# new\n")
+        self.assertFalse(self.client.get("/api/cron").json["editable"])
+        self.table += b"# administrator fixed table\n"
+        data["revision"] = self.client.get("/api/cron").json["revision"]
+        with patch.object(api.cron, "read_table", side_effect=[self.table, self.table, b"# changed after write\n", self.table]):
+            self.assertEqual(self.mutation("/api/cron", data, "PUT").status_code, 409)
+        for state in ("read_failed", "unavailable"):
+            with patch.object(api.cron, "read_table", side_effect=api.cron.CronError(state)):
+                self.assertEqual(self.client.get("/api/cron").json["task_state"], state)
+                self.assertEqual(self.mutation("/api/cron", data, "PUT").status_code, 503)
+
+    def test_service_and_read_diagnostics(self):
+        for output, expected in [(b"LoadState=loaded\nActiveState=inactive\n","stopped"),
+                                 (b"LoadState=loaded\nActiveState=failed\n","stopped"),
+                                 (b"LoadState=not-found\nActiveState=inactive\n","unknown"),
+                                 (b"LoadState=loaded\nActiveState=active\n","active")]:
+            with patch.object(api.cron.subprocess, "run", return_value=subprocess.CompletedProcess([],0,output,b"")):
+                self.assertEqual(self.real_service_state(), expected)
+        with patch.object(api.cron.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(self.real_service_state(), "unknown")
+        with patch.object(api.cron, "run_crontab", return_value=subprocess.CompletedProcess([],1,b"",b"no crontab for fixture\n")):
+            self.assertIsNone(api.cron.read_table())
+        with patch.object(api.cron, "run_crontab", return_value=subprocess.CompletedProcess([],1,b"",b"permission denied: no crontab access")):
+            with self.assertRaises(api.cron.CronError):
+                api.cron.read_table()
+
+    def test_reset_is_scoped_and_clears_only_selected_secrets(self):
+        self.login()
+        settings = self.ext["settings"]
+        previous = settings.get()
+        defaults = api.Settings(self.root / "config.example.py").read()[1]
+        for tab, secret in (("mail","IMAP_PASSWORD"),("wordpress","WP_APP_PASSWORD"),("vk","VK_ACCESS_TOKEN")):
+            before = settings.read()[1]
+            body = {"revision": previous["revision"], "tab":tab}
+            self.assertEqual(self.mutation("/api/settings/reset", body, token="bad").status_code, 403)
+            response = self.mutation("/api/settings/reset", body)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json["configured_secrets"][secret])
+            self.assertEqual(self.mutation("/api/settings/reset", body).status_code, 409)
+            after = settings.read()[1]
+            self.assertEqual(after, before | {name:defaults[name] for name in api.TAB_FIELDS[tab]})
+            self.assertEqual(after[secret], "")
+            previous = response.json
+        result = self.mutation("/api/settings", {"revision": previous["revision"],
+            "values":{"WP_URL":"https://offline.invalid","WP_APP_PASSWORD":"replacement"}}, "PUT")
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("replacement", result.get_data(as_text=True))
+        self.assertEqual(self.mutation("/api/settings/reset", {"revision":result.json["revision"], "tab":"infra"}).status_code, 400)
 
 
 class ReaderChecks(unittest.TestCase):
@@ -532,10 +719,32 @@ class ProcessChecks(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / "called").exists())
 
+    @unittest.skipIf(os.name == "nt", "Unix cron wrapper")
+    def test_manual_and_cron_reject_blank_template_before_import(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("prelaunch.py", "log.py", "cron-newsbot.sh"):
+                shutil.copyfile(ROOT / name, root / name)
+            shutil.copyfile(ROOT / "config.example.py", root / "config.py")
+            (root / "main.py").write_text('raise AssertionError("pipeline imported")')
+            flags = root / "flags"
+            flags.mkdir()
+            (flags / "delayed.publish").touch()
+            for command in ([sys.executable, str(root / "prelaunch.py")], ["/bin/sh", str(root / "cron-newsbot.sh")]):
+                result = subprocess.run(command, env=os.environ | {"NEWSBOT_PYTHON":sys.executable},
+                                        cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(sorted(p.name for p in flags.iterdir()), [".main.lock", "delayed.publish"])
+            logs = list((root / "logs").glob("*.txt"))
+            self.assertEqual(len(logs), 2)
+            for path in logs:
+                self.assertEqual(path.read_text(encoding="utf-8").count("[ERROR]"), 3)
+
     def prepare_fixture(self, root):
         for name in ("prelaunch.py", "log.py"):
             shutil.copyfile(ROOT / name, root / name)
-        shutil.copyfile(ROOT / "config.example.py", root / "config.py")
+        write_config(root)
         (root / "main.py").write_text('import log,time\nfrom pathlib import Path\n'
             'def main(**options):\n log.block("offline child")\n time.sleep(1)\n'
             ' Path(__file__).with_name("completed").touch()\n return False\n')

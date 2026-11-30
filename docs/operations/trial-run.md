@@ -27,7 +27,7 @@ Codex не обязан повторять полный регрессионны
 | `probe/check_webui_api.py` | Сессии, CSRF, конфигурация, Debug, запуск, cron, прокси, история, SSE, отдельные процессы |
 | `probe/check_webui_browser.py` | Реальный HTTP/SSE на изолированном стенде, вход/выход, просмотрщики, настройки, контролы |
 | `probe/check_webui_journal.py` | Chromium с подменёнными API/SSE, блоки журнала, масштаб, темы, фильтры, экспорт, resync |
-| `probe/serve_webui_fixture.py` | Временный Waitress-стенд с подставным конвейером |
+| `probe/serve_webui_fixture.py` | Временный Waitress-стенд с подставным конвейером, изолированной таблицей cron и ответом службы |
 
 ## Выбор проверок
 
@@ -76,6 +76,8 @@ python probe/serve_webui_fixture.py --prefix /newsbot --port 18081
 python probe/check_webui_browser.py --fixture-root "$ROOT" --url http://127.0.0.1:18081/newsbot/ --chromium /usr/bin/chromium
 python probe/check_webui_journal.py --chromium /usr/bin/chromium
 ```
+
+Параметр `--screenshots КАТАЛОГ` у check_webui_browser.py сохраняет виды интервала, ручного режима, дублей и подтверждения сброса. Для полного браузерного прогона используйте свежий стенд.
 
 Указать фактический путь к Chromium, если отличается; после проверки остановить временный стенд. Никогда не направлять браузерный probe на действующий Newsbot. Проверки системных блокировок, отдельных процессов и localhost требуют поддержки соответствующих операций средой. Офлайн-стенд не подтверждает реальный cron/systemd, HTTPS-прокси, Pandoc и доступность внешних сервисов.
 

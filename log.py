@@ -102,7 +102,7 @@ def setup(*, directory=None, retention_days=None, max_total_mb=None, stream=None
         raise ValueError("LOG_RETENTION_DAYS и LOG_MAX_TOTAL_MB должны быть больше нуля.")
     _secrets = tuple(str(value) for name, value in vars(config).items()
                      if any(key in name for key in ("PASSWORD", "TOKEN", "SECRET", "API_KEY"))
-                     and isinstance(value, str) and value)
+                     and isinstance(value, str) and value.strip())
     _file_path = None
     _header = None
     _archive_broken = False

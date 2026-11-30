@@ -5,8 +5,8 @@
     const settings = $('settings'), logBottom = document.querySelector('.log-bottom');
     const panelToggle = $('toggle-panel'), followButton = $('follow-log');
     const tabs = [...document.querySelectorAll('[role="tab"]')];
-    const inputs = [...form.querySelectorAll('input[name], select[name]')];
-    let defaults = {}, loadedValues = {}, revision = null, csrfToken = '';
+    const workInputs = [...form.querySelectorAll('input[name]:not([type="radio"]), select[name]')];
+    let loadedValues = {}, revision = null, csrfToken = '';
     let records = [];
     let removedRecords = null, activeTab = 'mail', collapsed = true;
     const settingsWindow = { x: 0, y: 0, width: 0, height: 0 };
@@ -16,14 +16,12 @@
     let historyReady = false, greetingPending = true, greetingTimer;
     const delivered = new Map();
     const apiBase = new URL('api/', document.baseURI);
-    const workInputs = inputs.filter(input => !input.name.startsWith('DEMO_'));
     workInputs.forEach(input => { input.disabled = true; input.value = ''; });
     $('save-settings').disabled = true;
     $('reset-settings').disabled = true;
     $('run-now').disabled = true;
     $('schedule-toggle').disabled = true;
     try { localStorage.removeItem('zanevka-console-prototype-v1'); } catch { /* Optional cleanup. */ }
-    const dirtyTabs = new Set();
     const levelLabels = { info: 'INFO', success: 'OK', warning: 'WARNING', error: 'ERROR', muted: 'INFO' };
     const logTail = document.createElement('div');
     logTail.className = 'log-scroll-tail';
@@ -219,6 +217,7 @@
       $('settings-heading').textContent = panel.dataset.heading;
       $('settings-description').textContent = panel.dataset.description;
       if (changed) $('settings-scroll').scrollTop = 0;
+      updateSchedule();
       if (collapsed) togglePanel();
     }
 
@@ -380,16 +379,113 @@
       if (message) uiLog(message, state === 'error' ? 'error' : 'info');
     }
 
+    const preset = $('cron-preset'), custom = $('cron-custom'), interval = $('cron-interval');
+    const cronInput = $('cron-expression');
+    const defaultCron = preset.querySelector('option[selected]').value;
+    const syntaxMessage = 'Недопустимый синтаксис cron.\nИсправьте выражение и повторите сохранение.';
+    let draftRevision = null, cronFailure = null, saving = false;
+
+    function cronValidation(value) {
+      if (!value || /[^a-zA-Z0-9*/, \t-]/.test(value)) return syntaxMessage;
+      const fields = value.trim().split(/[ \t]+/);
+      if (fields.length !== 5) return syntaxMessage;
+      if (!/^\d+$/.test(fields[0]) || Number(fields[0]) > 59) {
+        return /^[0-9*/,\-]+$/.test(fields[0])
+          ? 'Минимальный интервал между запусками составляет 1 час. Укажите конкретную минуту запуска в первом поле выражения cron.'
+          : syntaxMessage;
+      }
+      const limits = [[0,23,[]], [1,31,[]], [1,12,'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ')],
+                      [0,7,'sun mon tue wed thu fri sat'.split(' ')]];
+      for (const [index, [low, high, names]] of limits.entries()) {
+        const field = fields[index + 1];
+        if (names.includes(field.toLowerCase())) continue;
+        for (const item of field.split(',')) {
+          const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(item);
+          if (!match) return syntaxMessage;
+          if (match[2] && (!/[1-9]/.test(match[2]) ||
+              (match[1] !== '*' && !match[1].includes('-')))) return syntaxMessage;
+          if (match[1] === '*') {
+            if (field.includes(',')) return syntaxMessage;
+            continue;
+          }
+          const ends = match[1].split('-').map(Number);
+          if (ends.some(n => n < low || n > high) || ends[0] > ends[1]) return syntaxMessage;
+        }
+      }
+      return '';
+    }
+
     function updateSchedule() {
       const schedule = serverStatus?.schedule;
-      const interval = form.elements.DEMO_INTERVAL, timezone = form.elements.DEMO_TIMEZONE;
-      interval.disabled = true; timezone.disabled = true;
-      const expression = schedule?.expression;
-      const match = expression?.match(/^0 \*\/(1|2|4|6|12) \* \* \*$/);
-      interval.value = expression === '0 * * * *' ? '1' : match ? match[1] : '';
-      timezone.value = schedule?.timezone || '';
-      $('cron-expression').textContent = expression || '—';
-      $('cron-description').textContent = schedule?.detail || 'Расписание не подтверждено.';
+      const editable = connected && schedule?.editable && !saving;
+      if (draftRevision === null) {
+        const value = schedule?.expression || defaultCron;
+        const matched = [...preset.options].some(option => option.value === value);
+        custom.checked = !matched;
+        interval.checked = matched;
+        preset.value = matched ? value : defaultCron;
+        cronInput.value = value;
+      }
+      interval.disabled = custom.disabled = !editable;
+      preset.disabled = !editable || custom.checked;
+      cronInput.disabled = !editable || interval.checked;
+      $('reset-settings').disabled = saving || (activeTab === 'cron' ? !editable : !revision);
+      $('save-settings').disabled = saving || (!revision && !(editable && (activeTab === 'cron' || draftRevision !== null)));
+      if (cronFailure && (schedule?.revision !== cronFailure.revision || (cronFailure.state === 'write_failed' && schedule.task_state !== 'write_failed'))) cronFailure = null;
+      const state = schedule?.task_state;
+      const stopped = schedule?.service_state === 'stopped';
+      let message = schedule?.detail || '';
+      if (stopped && state === 'present') {
+        message += '\nРасписание настроено, но автоматические запуски не выполняются. Обратитесь к администратору сервера.';
+      } else if (!stopped && ['absent','missing','duplicates'].includes(state)) {
+        message += '\nВыберите интервал или введите собственное выражение cron и нажмите «Сохранить настройки».';
+      } else if (!stopped && state === 'syntax') {
+        message = syntaxMessage;
+      } else if (!stopped && state === 'present') {
+        message = [...preset.options].some(option => option.value === schedule.expression)
+          ? 'Расписание настроено.' : 'Используется пользовательское расписание.';
+      }
+      const validation = draftRevision !== null ? cronValidation(cronInput.value) : '';
+      const localError = cronFailure?.message || validation;
+      if (localError && schedule?.editable) message = localError;
+      const error = schedule?.platform !== 'Windows/manual' &&
+        (stopped || !!localError || state !== 'present');
+      const description = $('cron-description');
+      if (description.textContent !== message) description.textContent = message;
+      const warning = ['missing', 'absent'].includes(state) && !stopped && !localError;
+      description.className = 'config-status ' + (warning ? 'warning' : error ? 'error' : 'saved');
+      return error;
+    }
+
+    function editCron() {
+      draftRevision ??= serverStatus?.schedule.revision;
+      cronFailure = null;
+      if (interval.checked) cronInput.value = preset.value;
+      updateStatus();
+    }
+    [custom, interval].forEach(radio => radio.addEventListener('click', editCron));
+    preset.addEventListener('change', editCron);
+    cronInput.addEventListener('input', editCron);
+
+    async function saveCron(value, baseRevision) {
+      try {
+        const validation = cronValidation(value);
+        if (validation) throw new Error(validation);
+        const result = await api('cron', {method:'PUT', body:JSON.stringify({expression:value, revision:baseRevision})});
+        serverStatus.schedule = result.schedule;
+        cronFailure = null;
+        if (result.changed) uiLog('Расписание cron изменено: ' + result.schedule.expression, 'success');
+      } catch (error) {
+        try {
+          serverStatus.schedule = await api('cron');
+        } catch {
+          serverStatus.schedule = {task_state:'read_failed', detail:'Не удалось прочитать crontab.'};
+        }
+        cronFailure = {message:error.message, revision:serverStatus.schedule.revision, state:serverStatus.schedule.task_state};
+      } finally {
+        draftRevision = null;
+        updateStatus();
+      }
     }
 
     $('clear-log').addEventListener('click', () => {
@@ -502,12 +598,14 @@
       const busy = requestPending || ['running', 'starting'].includes(process);
       const schedule = serverStatus?.schedule;
       const confirmedSchedule = schedule?.enabled === true && schedule?.task_state === 'present';
-      const state = process === 'unknown' || !serverStatus ? 'error' : busy || confirmedSchedule ? 'running' : 'stopped';
+      const scheduleError = updateSchedule();
+      const state = process === 'unknown' || scheduleError || !serverStatus ? 'error' : busy || confirmedSchedule ? 'running' : 'stopped';
       $('running-status').dataset.state = state;
-      $('running-status').classList.toggle('is-running', busy);
-      $('status-text').textContent = process === 'unknown' || !serverStatus ? 'Ошибка' : schedule?.platform === 'Windows/manual' && !busy ? 'Windows/manual' : {running:'Работает',stopped:'Остановлен'}[state];
+      $('running-status').classList.toggle('is-running', busy && !scheduleError);
+      $('status-text').textContent = state === 'error' ? 'Ошибка' : schedule?.platform === 'Windows/manual' && !busy ? 'Windows/manual' : {running:'Работает',stopped:'Остановлен'}[state];
       let title;
       if (!connected || !serverStatus || process === 'unknown') title = 'Ошибка связи с API';
+      else if (scheduleError) title = 'Ошибка расписания, проверьте вкладку CRON';
       else if (busy) title = 'Бот сейчас работает';
       else if (schedule?.platform === 'Windows/manual') title = 'Бот установлен в среде Windows, публикация новостей вручную или по задаче в планировщике';
       else if (confirmedSchedule) title = 'Бот запущен, публикация новостей по расписанию CRON';
@@ -517,10 +615,9 @@
       if (busy) stopGreeting();
       else startGreeting();
       $('schedule-toggle').setAttribute('aria-checked', String(schedule?.enabled === true));
-      $('schedule-toggle').disabled = !connected || !schedule || schedule.platform === 'Windows/manual';
+      $('schedule-toggle').disabled = !connected || scheduleError || !schedule || schedule.platform === 'Windows/manual';
       $('run-now').disabled = !connected || requestPending || !serverStatus?.can_run;
       $('run-now').setAttribute('aria-busy', String(busy));
-      updateSchedule();
     }
 
     function loginRedirect() {
@@ -707,57 +804,94 @@
         setSecretVisibility(button, button.previousElementSibling.type === 'password');
       });
     });
-    form.addEventListener('input', event => {
-      if (event.target.matches('input, select')) {
-        event.target.removeAttribute('aria-invalid');
-        if (!dirtyTabs.has(activeTab)) {
-          dirtyTabs.add(activeTab);
-        }
-        updateSchedule();
-      }
-    });
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      if (!revision || $('save-settings').disabled) return;
-      const invalid = workInputs.find(input => !input.checkValidity());
-      if (invalid) {
-        const panel = invalid.closest('[role="tabpanel"]'); switchTab(panel.id.replace('panel-', ''));
-        invalid.setAttribute('aria-invalid', 'true'); invalid.focus();
-        return;
-      }
+    form.addEventListener('input', event => event.target.removeAttribute('aria-invalid'));
+
+    async function saveConfig() {
       const values = {};
       for (const input of workInputs) {
         const value = input.type === 'number' ? Number(input.value) : input.value;
-        if (input.dataset.secret ? value !== '' : value !== loadedValues[input.name]) values[input.name] = value;
+        if (input.dataset.secret ? !value : value === loadedValues[input.name]) continue;
+        if (!input.checkValidity()) {
+          switchTab(input.closest('[role="tabpanel"]').id.replace('panel-', ''));
+          input.setAttribute('aria-invalid', 'true');
+          input.focus();
+          return;
+        }
+        values[input.name] = value;
       }
-      $('save-settings').disabled = true;
-      try {
-        const result = await api('settings', {method:'PUT',body:JSON.stringify({values,revision})});
-        applySettings(result); dirtyTabs.clear();
-        configStatus('Настройки сохранены в config.py; применятся при следующем запуске.');
-      } catch (error) { showError(error); }
-      finally { $('save-settings').disabled = !revision; }
-    });
-
-    function applySettings(result) {
-      loadedValues = {...result.values}; defaults = {...result.values}; revision = result.revision;
-      workInputs.forEach(input => {
-        input.value = input.dataset.secret ? '' : result.values[input.name];
-        input.disabled = false;
-        if (input.dataset.secret) input.setAttribute('aria-description', result.configured_secrets[input.name] ? 'Значение настроено; пустое поле сохранит его.' : 'Значение не настроено.');
-      });
-      document.querySelectorAll('.secret-toggle').forEach(button => setSecretVisibility(button, false));
-      $('save-settings').disabled = false; $('reset-settings').disabled = false;
+      if (!Object.keys(values).length) return;
+      const result = await api('settings', {method:'PUT',body:JSON.stringify({values,revision})});
+      applySettings(result);
+      configStatus('Настройки сохранены в config.py; применятся при следующем запуске.');
     }
 
-    $('reset-settings').addEventListener('click', () => {
-      if (!revision) return;
-      $('panel-' + activeTab).querySelectorAll('input[name], select[name]').forEach(input => {
-        if (input.name.startsWith('DEMO_')) return;
-        input.value = input.dataset.secret ? '' : defaults[input.name]; input.removeAttribute('aria-invalid');
+    function setSaving(value) {
+      saving = value;
+      // Keep controls stable while a save or confirmed reset is in flight.
+      $('settings-scroll').inert = value;
+      updateSchedule();
+    }
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if ($('save-settings').disabled) return;
+      setSaving(true);
+      try {
+        await Promise.all([
+          revision && saveConfig().catch(showError),
+          draftRevision !== null && saveCron(cronInput.value, draftRevision)
+        ]);
+      } finally {
+        setSaving(false);
+        form.querySelector('[role="tabpanel"]:not([hidden]) [aria-invalid="true"]')?.focus();
+      }
+    });
+
+    function applySettings(result, tab = null) {
+      loadedValues = {...result.values};
+      revision = result.revision;
+      const panel = tab ? $('panel-' + tab) : form;
+      workInputs.filter(input => panel.contains(input)).forEach(input => {
+        input.value = input.dataset.secret ? '' : result.values[input.name];
+        input.disabled = false;
+        input.removeAttribute('aria-invalid');
+        if (input.dataset.secret) input.setAttribute('aria-description', result.configured_secrets[input.name] ? 'Значение настроено; пустое поле сохранит его.' : 'Значение не настроено.');
       });
-      $('panel-' + activeTab).querySelectorAll('.secret-toggle').forEach(button => setSecretVisibility(button, false));
-      configStatus('Восстановлены загруженные значения config.py.');
+      panel.querySelectorAll('.secret-toggle').forEach(button => setSecretVisibility(button, false));
+      updateSchedule();
+    }
+
+    const resetDialog = $('reset-dialog');
+    const resetImpact = {
+      mail:'Вам потребуется заново настроить параметры подключения к почтовому ящику.',
+      wordpress:'Вам потребуется заново указать данные подключения к аккаунту WordPress.',
+      vk:'Вам потребуется заново указать токен доступа VK API.',
+      cron:'Будет восстановлено стандартное расписание — каждые 2 часа.'
+    };
+    let resetRevision;
+    $('reset-settings').addEventListener('click', () => {
+      const name = $('tab-' + activeTab).textContent.trim();
+      resetRevision = activeTab === 'cron' ? draftRevision ?? serverStatus.schedule.revision : revision;
+      $('reset-description').textContent = 'Настройки вкладки «' + name + '» будут сброшены до значений по умолчанию.';
+      $('reset-impact').textContent = resetImpact[activeTab];
+      resetDialog.showModal();
+    });
+    $('reset-cancel').addEventListener('click', () => resetDialog.close());
+    $('reset-confirm').addEventListener('click', async () => {
+      const tab = activeTab;
+      resetDialog.close();
+      setSaving(true);
+      try {
+        if (tab === 'cron') {
+          await saveCron(defaultCron, resetRevision);
+        } else {
+          const result = await api('settings/reset', {method:'POST', body:JSON.stringify({tab, revision:resetRevision})});
+          applySettings(result, tab);
+          configStatus('Настройки вкладки «' + $('tab-' + tab).textContent.trim() + '» сброшены.');
+        }
+      } catch (error) {
+        configStatus(error.message, 'error');
+      } finally { setSaving(false); }
     });
 
     async function initialize() {

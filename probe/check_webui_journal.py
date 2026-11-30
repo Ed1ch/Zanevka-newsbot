@@ -104,7 +104,8 @@ def check_header(page):
         assert style("#running-status", ["marginTop", "marginLeft", "marginBottom"]) == ["-7px", "3px", "0px"]
         assert style("#toggle-panel", ["position", "marginTop"]) == ["fixed", "20px"]
         assert style("#logout", ["marginLeft"]) == ["10px"]
-        assert style(".identity-description", ["color", "opacity"]) == style(".schedule-toggle", ["color", "opacity"])
+        assert style(".identity-description", ["color", "opacity"]) == ["rgb(246, 245, 245)", "0.48"]
+        assert style(".schedule-toggle", ["color", "opacity"]) == ["rgb(246, 245, 245)", "0.902"]
         output = page.locator("#log-output").bounding_box()
         follow = page.get_by_role("button", name="К последнему сообщению")
         page.locator("#log-records").dispatch_event("wheel", {"deltaY": -100})
@@ -136,10 +137,16 @@ def check_header(page):
             assert style(selector, colors)[0] != hover[0] and button.bounding_box() == box
             page.mouse.move(0, 0)
             page.mouse.up()
-            button.evaluate("e=>e.disabled=true")
             button.hover()
-            assert style(selector, colors) == before
-            button.evaluate("e=>e.disabled=false")
+            # Read the disabled hover style in the same task as the change.
+            # The live status poll can otherwise re-enable the run button.
+            disabled_style = button.evaluate("""(e, names) => {
+              e.disabled = true;
+              const values = names.map(n => getComputedStyle(e)[n]);
+              e.disabled = false;
+              return values;
+            }""", colors)
+            assert disabled_style == before, (selector, disabled_style, before)
 
 
 def assert_at_bottom(page):
@@ -183,18 +190,19 @@ def check_greeting_and_status(context, status):
     assert rows.count() == 7
 
     page.reload()
+    page.wait_for_function("streams.length === 1")
     page.clock.run_for(2000)
     rows.first.wait_for()
     title = page.locator("#running-status")
     busy = "Бот сейчас работает"
-    missing = "Бот остановлен, расписание запуска на вкладке CRON в настройках не задано"
+    missing = "Ошибка расписания, проверьте вкладку CRON"
     for process, platform, enabled, task, text in [
         ("unknown", "Unix/cron", True, "present", "Ошибка связи с API"),
         ("idle", "Windows/manual", None, "unsupported", "Бот установлен в среде Windows, публикация новостей вручную или по задаче в планировщике"),
         ("idle", "Unix/cron", True, "present", "Бот запущен, публикация новостей по расписанию CRON"),
         ("idle", "Unix/cron", False, "present", "Бот остановлен, публикация новостей по расписанию отключена"),
         ("starting", "Windows/manual", None, "unsupported", busy),
-        ("running", "Unix/cron", False, "missing", busy),
+        ("running", "Unix/cron", False, "missing", missing),
     ] + [("idle", "Unix/cron", enabled, task, missing) for enabled in (False, True) for task in ("unknown", "missing", "ambiguous")]:
         data = {**status, "process_state": process, "schedule": dict(platform=platform, enabled=enabled, task_state=task)}
         page.evaluate("s=>streams.at(-1).emit('status',s)", data)
@@ -204,6 +212,7 @@ def check_greeting_and_status(context, status):
 
     for cause in ("manual", "starting", "running", "pagehide"):
         page.reload()
+        page.wait_for_function("streams.length === 1")
         page.clock.run_for(2000)
         rows.first.wait_for()
         if cause == "manual":
@@ -283,7 +292,9 @@ def main():
                     route.fulfill(status=code, content_type="application/json", body=json.dumps(body) if body is not None else "not json")
                     return
                 data = {"session": {"authenticated": True, "csrf_token": "fixture-csrf"}, "status": status,
-                        "settings": settings, "logs/history": snapshot, "run": {"accepted": True}, "schedule": status["schedule"]}[endpoint]
+                        "settings": settings, "settings/reset": settings, "logs/history": snapshot, "run": {"accepted": True}, "schedule": status["schedule"]}[endpoint]
+                if endpoint == "settings/reset":
+                    settings["values"]["IMAP_PORT"] = 993
                 if endpoint == "settings" and route.request.method == "PUT":
                     body = json.loads(route.request.post_data)
                     assert body["revision"] == settings["revision"]
@@ -378,8 +389,9 @@ def main():
         assert page.locator("[name=IMAP_PASSWORD]").input_value() == ""
         page.locator("[name=IMAP_PORT]").fill("123")
         page.locator("#reset-settings").click()
-        assert page.locator("[name=IMAP_PORT]").input_value() == "1993"
-        message(page, "Восстановлены загруженные значения").wait_for()
+        page.locator("#reset-confirm").click()
+        message(page, "Настройки вкладки «Почта» сброшены.").wait_for()
+        assert page.locator("[name=IMAP_PORT]").input_value() == "993"
         page.locator("#close-settings").click()
         assert not REMOVED.search(page.locator("#log-records").text_content())
         assert not REMOVED.search(export(page))
@@ -404,7 +416,7 @@ def main():
         message(page, "[UI] Потеряна связь с API.").wait_for()
         page.wait_for_function("!document.getElementById('run-now').disabled")
         page.locator("#run-now").click()
-        message(page, "Запрос запуска принят.").wait_for()
+        message(page, "[UI] Бот запущен вручную").wait_for()
         page.wait_for_function("!document.getElementById('run-now').disabled")
         assert "private API conflict" not in export(page)
 

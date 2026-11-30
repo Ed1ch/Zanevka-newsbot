@@ -97,9 +97,148 @@ def check_login_preview(page, url):
     page.remove_listener("request", track_preview)
 
 
+def check_cron(page, root, screenshots=None):
+    table = root / "crontab"
+    original = table.read_bytes()
+    url = page.url
+    preset = page.locator("#cron-preset")
+    expression = page.locator("#cron-expression")
+    status = page.locator("#cron-description")
+    save = page.locator("#save-settings")
+
+    def capture(name, selector=None):
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            target = page.locator(selector) if selector else page
+            target.screenshot(path=str(screenshots / (name + ".png")), animations="disabled")
+
+    def submit(value):
+        with page.expect_response(lambda r: r.url.endswith("/api/cron") and r.request.method == "PUT") as receipt:
+            save.click()
+        assert receipt.value.ok, receipt.value.text()
+        page.wait_for_function("!document.getElementById('settings-scroll').inert")
+        assert table.read_text().split(" /bin/sh")[0] == value
+
+    def fetch_state():
+        return page.request.get(url + "api/settings").json()
+
+    page.locator("#tab-cron").click()
+    while page.locator("html").get_attribute("data-newsbot-theme") != "original":
+        page.evaluate("document.getElementById('theme-easter-egg').click()")
+    assert expression.is_disabled() and preset.is_enabled()
+    left, right = page.locator("#panel-cron .field-group").all()
+    assert right.bounding_box()["x"] >= left.bounding_box()["x"] + left.bounding_box()["width"]
+    assert right.bounding_box()["y"] == left.bounding_box()["y"]
+    capture("interval", "#settings")
+    options = preset.locator("option").evaluate_all("options => options.map(o => o.value)")
+    assert len(options) == 7
+    for value in options:
+        preset.select_option(value)
+        assert expression.input_value() == value
+        submit(value)
+    page.locator("#cron-custom").check()
+    assert preset.is_disabled() and expression.input_value() == options[-1]
+    assert page.locator("#panel-cron .cron-help a").get_attribute("href") == (
+        "https://manpages.debian.org/bookworm/cron/crontab.5.en.html")
+    expression.fill("30 8-18/2,20 * jAn mOn")
+    submit("30 8-18/2,20 * jAn mOn")
+    expression.fill("15 8-18 * * 1-5")
+    with page.expect_response(lambda r: r.url.endswith("/api/status")):
+        pass  # Wait for the normal background poll with an unsaved draft.
+    assert expression.input_value() == "15 8-18 * * 1-5"
+    submit("15 8-18 * * 1-5")
+    page.reload()
+    page.locator("#tab-cron").click()
+    assert page.locator("#cron-custom").is_checked()
+    assert status.text_content() == "Используется пользовательское расписание."
+    capture("custom", "#settings")
+
+    # A server edit between draft and save must win. A valid change on another tab still saves.
+    expression.fill("10 8 * * *")
+    table.write_bytes(original)
+    page.request.get(url + "api/cron")
+    page.locator("#tab-wordpress").click()
+    page.locator("[name=WP_API_TIMEOUT]").fill("61")
+    with page.expect_response(lambda r: r.url.endswith("/api/cron") and r.status == 409):
+        save.click()
+    page.wait_for_function("!document.getElementById('settings-scroll').inert")
+    assert fetch_state()["values"]["WP_API_TIMEOUT"] == 61
+    page.locator("#tab-cron").click()
+    assert "повторите сохранение" in status.text_content()
+    assert expression.input_value() == "0 */2 * * *"
+    assert table.read_bytes() == original
+    page.locator("#cron-custom").check()
+    for bad, message in [("0,30 * * * *","Минимальный интервал"), ("0 27 * * *","Недопустимый синтаксис"),
+                         ("0 0 * JAN-MAR *","Недопустимый синтаксис"), ("0 0 * * MON,WED,FRI","Недопустимый синтаксис"),
+                         ("0 0 * * MON-FRI","Недопустимый синтаксис"), ("0 0 * 1,FEB *","Недопустимый синтаксис"),
+                         ("0 4~7 * * *","Недопустимый синтаксис")]:
+        expression.fill(bad)
+        assert message in status.text_content()
+        assert page.locator("#schedule-toggle").is_disabled()
+        with page.expect_response(lambda r: r.url.endswith("/api/cron") and r.request.method == "GET"):
+            save.click()
+        page.wait_for_function("!document.getElementById('settings-scroll').inert")
+        assert expression.input_value() == "0 */2 * * *"
+        assert table.read_bytes() == original
+        page.locator("#cron-custom").check()
+
+    table.write_bytes(original * 2)
+    page.request.get(url + "api/cron")
+    page.reload()
+    page.locator("#tab-cron").click()
+    page.get_by_text("Обнаружены дублирующиеся", exact=False).wait_for()
+    assert page.locator("#schedule-toggle").is_disabled()
+    assert page.locator("#status-text").inner_text() == "Ошибка"
+    assert page.locator("#run-now").is_enabled()
+    capture("duplicates")
+    assert table.read_bytes() == original * 2
+    preset.select_option("0 */4 * * *")
+    submit("0 */4 * * *")
+    assert len(table.read_bytes().splitlines()) == 1
+    assert page.locator("#schedule-toggle").is_enabled()
+    page.locator("#tab-mail").click()
+    port = page.locator("[name=IMAP_PORT]")
+    port.fill("2993")
+    page.locator("#tab-cron").click()
+    page.locator("#reset-settings").click()
+    capture("reset")
+    page.locator("#reset-cancel").click()
+    assert expression.input_value() == "0 */4 * * *"
+    page.locator("#reset-settings").click()
+    with page.expect_response(lambda r: r.url.endswith("/api/cron") and r.request.method == "PUT"):
+        page.locator("#reset-confirm").click()
+    page.wait_for_function("!document.getElementById('settings-scroll').inert")
+    assert table.read_bytes() == original
+    assert page.get_by_text("[UI] Расписание cron изменено: 0 */2 * * *",exact=True).count() == 1
+    page.locator("#tab-mail").click()
+    assert port.input_value() == "2993"
+    for tab, secret in [("wordpress","WP_APP_PASSWORD"),("vk","VK_ACCESS_TOKEN"),("mail","IMAP_PASSWORD")]:
+        page.locator("#tab-" + tab).click()
+        page.locator("#reset-settings").click()
+        previous = fetch_state()
+        page.locator("#reset-cancel").click()
+        assert previous == fetch_state()
+        page.locator("#reset-settings").click()
+        with page.expect_response(lambda r: r.url.endswith("/api/settings/reset")):
+            page.locator("#reset-confirm").click()
+        page.wait_for_function("!document.getElementById('settings-scroll').inert")
+        assert not fetch_state()["configured_secrets"][secret]
+        if tab != "mail":
+            assert port.input_value() == "2993"
+            assert fetch_state()["values"]["IMAP_PORT"] == previous["values"]["IMAP_PORT"]
+        else:
+            assert port.input_value() == "993"
+    page.locator("#tab-vk").click()
+    page.locator("[name=VK_ACCESS_TOKEN]").fill("offline-reconfigured")
+    with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"):
+        save.click()
+    assert fetch_state()["configured_secrets"]["VK_ACCESS_TOKEN"]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture-root", required=True, type=Path)
+    parser.add_argument("--screenshots", type=Path, help="Save four CRON acceptance views")
     parser.add_argument("--url", default="http://127.0.0.1:18081/newsbot/")
     parser.add_argument("--chromium", default="/usr/bin/chromium")
     args = parser.parse_args()
@@ -123,7 +262,7 @@ def main():
         page.get_by_role("button", name="Войти").click()
         page.wait_for_url(args.url)
         page.wait_for_function("!document.getElementById('save-settings').disabled")
-        assert page.locator('[name="IMAP_HOST"]').input_value() == "YOUR_IMAP_SERVER"
+        assert page.locator('[name="IMAP_HOST"]').input_value() == "imap.example.invalid"
         assert page.locator('[name="IMAP_PASSWORD"]').input_value() == ""
         main_style = page.locator('[name="IMAP_HOST"]').evaluate("e => ({background:getComputedStyle(e).backgroundColor,border:getComputedStyle(e).borderColor,color:getComputedStyle(e).color})")
         assert style == main_style, (style, main_style)
@@ -361,8 +500,14 @@ def main():
                 break
             page.wait_for_timeout(200)
         page.locator("#preview-records").get_by_text("OFFLINE COMPLETE").wait_for()
+        page.locator('input[name="username"]').fill("browser-admin")
+        page.locator('input[name="password"]').fill("browser-offline-fixture")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_url(args.url)
+        check_cron(page, args.fixture_root, args.screenshots)
+        assert not errors, errors
         print(json.dumps({'browser':browser.version,'live_log_latency_seconds':round(latency,3),
-            'page_errors':errors,'checks':'login-preview/auth/settings/two-panels/SSE/prefix/XSS/scroll/theme/tabs/drag/resize/scale/filter/export/clear/logout'},ensure_ascii=False))
+            'page_errors':errors,'checks':'cron/reset/login-preview/auth/settings/two-panels/SSE/prefix/XSS/scroll/theme/tabs/drag/resize/scale/filter/export/clear/logout'},ensure_ascii=False))
         browser.close()
 
 

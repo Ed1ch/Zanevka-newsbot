@@ -139,3 +139,22 @@ body.settings-interacting * { user-select: none !important; cursor: var(--settin
 .log-filter-menu { position: fixed; z-index: 50; }
 @media (max-width: 1050px) { .log-bottom { right: 28px; } }
 @media (max-width: 750px) { .log-bottom { right: 16px; } }
+
+.settings.is-open #panel-cron .form-layout { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+.cron-mode { display: flex; align-items: center; gap: 6px; color: var(--ink); font-size: 12px; }
+.cron-mode input { margin: 0; accent-color: var(--ink); }
+.cron-field { margin: 6px 0 12px 20px; }
+.cron-field :disabled { opacity: .62; }
+.cron-help { font: 11px/1.8 var(--ui); }
+.cron-arrow { font-family: var(--mono); }
+.cron-help a { color: inherit; }
+.config-status.warning { color: color-mix(in srgb, var(--amber) 35%, var(--ink)); }
+#cron-description { white-space: pre-line; }
+#reset-dialog {
+  width: min(360px, 90vw); padding: 20px; border: 1px solid var(--ink-muted);
+  border-radius: var(--tab-radius); color: var(--ink); background: var(--paper-light);
+  font: inherit; font-size: 13px;
+}
+#reset-dialog::backdrop { background: #020d2366; }
+#reset-dialog .config-actions { justify-content: flex-end; }
+#reset-confirm { background: #a3382a; border-color: #a3382a; }

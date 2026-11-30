@@ -9,9 +9,9 @@ OUTPUT_DIR = r"extracted_images"
 # WORDPRESS
 # =========================
 
-WP_URL = "https://www.example.com"
-WP_USERNAME = "your_username"
-WP_APP_PASSWORD = "your_application_password"
+WP_URL = ""
+WP_USERNAME = ""
+WP_APP_PASSWORD = ""
 WP_API_TIMEOUT = 30
 
 # =========================
@@ -26,7 +26,7 @@ GALLERY_SIZE = "medium"
 # VK
 # =========================
 
-VK_ACCESS_TOKEN = "your_vk_access_token"
+VK_ACCESS_TOKEN = ""
 VK_API_VERSION = "5.199"
 VK_API_TIMEOUT = 15
 
@@ -34,12 +34,11 @@ VK_API_TIMEOUT = 15
 # IMAP / MAIL DOWNLOADER
 # =========================
 
-# Оставьте фактические значения вашего тестового ящика.
-IMAP_HOST = "YOUR_IMAP_SERVER"
+IMAP_HOST = ""
 IMAP_PORT = 993
 
-IMAP_USERNAME = "news@zanevkaorg.ru"
-IMAP_PASSWORD = "YOUR_IMAP_PASSWORD"
+IMAP_USERNAME = ""
+IMAP_PASSWORD = ""
 
 IMAP_MAILBOX = "INBOX"
 IMAP_TRASH = "Trash"

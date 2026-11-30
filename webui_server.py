@@ -14,8 +14,6 @@ from pathlib import Path
 import queue
 import re
 import secrets
-import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -27,6 +25,7 @@ from uuid import uuid4
 from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
+import newsbot_cron as cron
 import prelaunch
 
 
@@ -42,6 +41,11 @@ TEXT_FIELDS = {"IMAP_HOST", "IMAP_USERNAME", "IMAP_MAILBOX", "IMAP_TRASH", "IMAP
                "IMAP_OUTPUT_DIR", "WP_URL", "WP_USERNAME", "POST_STATUS", "GALLERY_SIZE",
                "VK_API_VERSION"} | SECRET_FIELDS
 SETTING_FIELDS = TEXT_FIELDS | INTEGER_FIELDS.keys()
+TAB_FIELDS = {
+    "mail": {name for name in SETTING_FIELDS if name.startswith("IMAP_")},
+    "wordpress": {name for name in SETTING_FIELDS if name.startswith(("WP_", "POST_", "GALLERY_"))},
+    "vk": {name for name in SETTING_FIELDS if name.startswith("VK_")},
+}
 JOURNAL_NAME = re.compile(r"\d{8}_\d{6}_[0-9a-f]{6}\.txt\Z")
 HEADER = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(INFO|OK|WARNING|ERROR)\] ")
 
@@ -158,13 +162,23 @@ class Settings:
         if set(data) != {"values", "revision"}:
             raise APIError("invalid_settings", "Нужны values и revision.")
         self.validate(data["values"])
+        return self.update(data["values"], data["revision"])
+
+    def reset(self, tab, revision):
+        if not isinstance(tab, str) or tab not in TAB_FIELDS:
+            raise APIError("invalid_tab", "Выберите вкладку настроек.")
+        _, template, _ = Settings(self.path.with_name("config.example.py")).read()
+        defaults = {name: template[name] for name in TAB_FIELDS[tab]}
+        return self.update(defaults, revision, reset=True)
+
+    def update(self, changes, revision, *, reset=False):
         with self.lock:
             raw, values, spans = self.read()
-            if data["revision"] != hashlib.sha256(raw).hexdigest():
+            if revision != hashlib.sha256(raw).hexdigest():
                 raise APIError("revision_conflict", "Конфигурация изменена. Загрузите её заново.", 409)
             replacements = []
-            for name, value in data["values"].items():
-                if name in SECRET_FIELDS and not value:
+            for name, value in changes.items():
+                if not reset and name in SECRET_FIELDS and not value:
                     continue
                 start, end = spans[name]
                 replacements.append((start, end, repr(value).encode("utf-8")))
@@ -476,60 +490,73 @@ class BotControl:
         self.previous = "idle"
         self.cooldown = 0
         self.schedule_cache = (0, None)
+        self.write_failure = None
         self.hub = None
 
     def schedule(self, refresh=False):
         if not refresh and self.schedule_cache[0] > time.monotonic():
             return self.schedule_cache[1]
         result = {"platform": "Windows/manual" if os.name == "nt" else "Unix/cron",
-                  "enabled": None, "task_state": "unknown", "expression": None,
-                  "timezone": None, "detail": "Расписание не подтверждено."}
-        if os.name == "nt":
-            result["task_state"] = "unsupported"
-            result["detail"] = "Windows/manual; Планировщик заданий настраивается вне API."
-        else:
+                  "enabled": None, "task_state": "unsupported", "expression": None,
+                  "revision": None, "service_state": "unknown", "editable": False}
+        if os.name != "nt":
             try:
-                disabled = self.flags / ".newsbot.disabled"
                 try:
-                    disabled.lstat()
+                    (self.flags / ".newsbot.disabled").lstat()
                     result["enabled"] = False
                 except FileNotFoundError:
                     result["enabled"] = True
-                executable = shutil.which("crontab")
-                if executable:
-                    process = subprocess.run([executable, "-l"], capture_output=True,
-                        text=True, timeout=3, check=False)
-                    if process.returncode == 0:
-                        expected = str(self.root / "cron-newsbot.sh")
-                        entries = [line.strip() for line in process.stdout.splitlines()
-                                   if line.strip() and not line.lstrip().startswith("#")]
-                        tasks = []
-                        for line in entries:
-                            fields = line.split(maxsplit=5)
-                            if len(fields) != 6:
-                                continue
-                            try:
-                                command = shlex.split(fields[5])
-                            except ValueError:
-                                continue
-                            if command == [expected] or command in (["sh", expected], ["/bin/sh", expected]):
-                                tasks.append(line)
-                        if len(tasks) == 1:
-                            result["task_state"] = "present"
-                            result["expression"] = " ".join(tasks[0].split()[:5])
-                            # Only explicit CRON_TZ preceding the job is known.
-                            for line in entries[:entries.index(tasks[0])]:
-                                if line.startswith("CRON_TZ="):
-                                    result["timezone"] = line.split("=", 1)[1].strip('"\'')
-                            result["detail"] = "Задание текущего пользователя найдено; состояние службы cron не проверяется."
-                        else:
-                            result["task_state"] = "missing" if not tasks else "ambiguous"
-                    elif "no crontab" in process.stderr.lower():
-                        result["task_state"] = "missing"
-            except (OSError, subprocess.SubprocessError):
-                pass
+                table = cron.Table(cron.read_table(), self.root)
+                result.update(task_state=table.state, expression=table.expression,
+                              revision=table.revision)
+            except cron.CronError as error:
+                result["task_state"] = error.code
+            except OSError:
+                result["task_state"] = "read_failed"
+            if self.write_failure:
+                failed_revision, retry_after = self.write_failure
+                if result["revision"] == failed_revision and time.monotonic() < retry_after:
+                    result["task_state"] = "write_failed"
+                else:
+                    self.write_failure = None
+            result["service_state"] = cron.service_state()
+            result["editable"] = (result["task_state"] in {
+                "present", "absent", "missing", "duplicates", "frequency", "syntax"
+            } and result["service_state"] != "stopped")
+        code = "stopped" if result["service_state"] == "stopped" else result["task_state"]
+        result["detail"] = cron.MESSAGES.get(code, "Расписание настроено.")
         self.schedule_cache = (time.monotonic() + 30, result)
         return result
+
+    def save_cron(self, value, revision):
+        with self.lock:
+            value = cron.expression(value)
+            current = self.schedule(refresh=True)
+            if current["revision"] is not None and revision != current["revision"]:
+                raise cron.CronError("conflict")
+            if not current["editable"]:
+                code = "stopped" if current["service_state"] == "stopped" else current["task_state"]
+                raise cron.CronError(code)
+            table = cron.Table(cron.read_table(), self.root)
+            if revision != table.revision:
+                raise cron.CronError("conflict")
+            updated = table.replace(value)
+            changed = updated != table.raw
+            if changed:
+                try:
+                    if cron.run_crontab("-", updated).returncode:
+                        raise cron.CronError("write_failed")
+                except cron.CronError as error:
+                    if error.code == "write_failed":
+                        self.write_failure = (table.revision, time.monotonic() + 30)
+                    raise
+            actual = self.schedule(refresh=True)
+            expected_revision = hashlib.sha256(b"table:" + updated).hexdigest()
+            if actual["revision"] is None:
+                raise cron.CronError(actual["task_state"])
+            if actual["revision"] != expected_revision or actual["expression"] != value:
+                raise cron.CronError("conflict")
+            return {"schedule": actual, "changed": changed}
 
     def status(self):
         with self.lock:
@@ -778,6 +805,28 @@ def create_app(cfg, *, root=ROOT, config_path=None, start_reader=True):
     def put_settings():
         return jsonify(settings.save(body({"values", "revision"})))
 
+    @app.post("/api/settings/reset")
+    def reset_settings():
+        data = body({"tab", "revision"})
+        return jsonify(settings.reset(data["tab"], data["revision"]))
+
+    @app.get("/api/cron")
+    def get_cron():
+        with control.lock:
+            return jsonify(control.schedule(refresh=True))
+
+    @app.put("/api/cron")
+    def put_cron():
+        data = body({"expression", "revision"})
+        try:
+            return jsonify(control.save_cron(data["expression"], data["revision"]))
+        except cron.CronError as error:
+            status = 409 if error.code == "conflict" else 400 if error.code in {
+                "syntax", "frequency", "unsupported"} else 503
+            with control.lock:
+                control.schedule(refresh=True)
+            raise APIError(error.code, str(error), status) from None
+
     @app.put("/api/schedule")
     def put_schedule():
         data = body({"enabled"})
@@ -786,6 +835,9 @@ def create_app(cfg, *, root=ROOT, config_path=None, start_reader=True):
         if os.name == "nt":
             raise APIError("schedule_unsupported", "Windows/manual; управление планировщиком не поддерживается.", 400)
         with control.lock:
+            state = control.schedule(refresh=True)
+            if state["task_state"] != "present" or not state["editable"]:
+                raise APIError("schedule_failed", state["detail"], 409)
             try:
                 control.flags.mkdir(exist_ok=True)
                 disabled = control.flags / ".newsbot.disabled"

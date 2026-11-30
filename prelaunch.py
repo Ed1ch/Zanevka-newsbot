@@ -218,6 +218,22 @@ def main():
         log.setup(prune=False)
         log.activate()
         log.cleanup_empty_journals()
+        groups = (
+            (("IMAP_HOST", "IMAP_USERNAME", "IMAP_PASSWORD", "IMAP_MAILBOX"),
+             "почтовому ящику", "«Почта»"),
+            (("WP_URL", "WP_USERNAME", "WP_APP_PASSWORD"), "WordPress", "WordPress"),
+            (("VK_ACCESS_TOKEN",), "VK API", "«API VK»"),
+        )
+        incomplete = False
+        for fields, service, tab in groups:
+            if any(not isinstance(getattr(config, key, None), str) or
+                   not getattr(config, key).strip() for key in fields):
+                log.block(f"Не заполнены параметры подключения к {service}.", level="ERROR")
+                log.detail(f"Заполните настройки во вкладке {tab}.")
+                incomplete = True
+        if incomplete:
+            return 1
+
         import main as pipeline
 
         empty = pipeline.main(
@@ -241,4 +257,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

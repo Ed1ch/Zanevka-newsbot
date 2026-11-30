@@ -1,6 +1,7 @@
 """Disposable offline browser fixture. No production config or mail is used."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -8,6 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from offline_config import write_config
 import prelaunch
 from webui_server import create_app
 from werkzeug.security import generate_password_hash
@@ -23,8 +25,21 @@ def main():
         shutil.copytree(ROOT / "webui", root / "webui")
         for name in ("prelaunch.py", "log.py"):
             shutil.copyfile(ROOT / name, root / name)
-        config = (ROOT / "config.example.py").read_text(encoding="utf-8-sig")
-        (root / "config.py").write_text(config, encoding="utf-8")
+        write_config(root)
+        shutil.copyfile(ROOT / "config.example.py", root / "config.example.py")
+        # Child processes see only the disposable table and stub service status.
+        binary = root / "bin"
+        binary.mkdir()
+        table = root / "crontab"
+        table.write_text(f"0 */2 * * * /bin/sh {root}/cron-newsbot.sh\n")
+        for name, script in {
+            "crontab": 'case "$1" in -l) cat "$OFFLINE_CRONTAB";; -) cat > "$OFFLINE_CRONTAB";; *) exit 1;; esac',
+            "systemctl": 'echo LoadState=loaded; echo ActiveState=active',
+        }.items():
+            tool = binary / name
+            tool.write_text("#!/bin/sh\n" + script + "\n")
+            tool.chmod(0o755)
+        os.environ.update(PATH=str(binary) + os.pathsep + os.environ["PATH"], OFFLINE_CRONTAB=str(table))
         (root / "main.py").write_text('''import log, time
 def main(**options):
     log.block("OFFLINE BROWSER RUN")
