@@ -122,13 +122,23 @@ def check_cron(page, root, screenshots=None):
     def fetch_state():
         return page.request.get(url + "api/settings").json()
 
+    # Theme clicks are outside settings and intentionally close the drawer.
+    # Select the theme before opening CRON, independently of the random initial theme.
+    page.wait_for_function("!document.getElementById('save-settings').disabled")
+    for _ in range(4):
+        if page.locator("html").get_attribute("data-newsbot-theme") == "original":
+            break
+        page.locator("#theme-easter-egg").click()
+    assert page.locator("html").get_attribute("data-newsbot-theme") == "original"
     page.locator("#tab-cron").click()
-    while page.locator("html").get_attribute("data-newsbot-theme") != "original":
-        page.evaluate("document.getElementById('theme-easter-egg').click()")
     assert expression.is_disabled() and preset.is_enabled()
     left, right = page.locator("#panel-cron .field-group").all()
-    assert right.bounding_box()["x"] >= left.bounding_box()["x"] + left.bounding_box()["width"]
-    assert right.bounding_box()["y"] == left.bounding_box()["y"]
+    left.wait_for(state="visible")
+    right.wait_for(state="visible")
+    left_box, right_box = left.bounding_box(), right.bounding_box()
+    assert left_box is not None and right_box is not None, "CRON columns must be visible"
+    assert right_box["x"] >= left_box["x"] + left_box["width"]
+    assert right_box["y"] == left_box["y"]
     capture("interval", "#settings")
     options = preset.locator("option").evaluate_all("options => options.map(o => o.value)")
     assert len(options) == 7
