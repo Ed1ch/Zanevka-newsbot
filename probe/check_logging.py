@@ -27,6 +27,8 @@ sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("config", ROOT / "config.example.py")
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
+from offline_config import CONNECTION
+config.__dict__.update(CONNECTION)
 sys.modules["config"] = config
 
 
@@ -99,6 +101,28 @@ class LoggingChecks(unittest.TestCase):
         )
         self.connection.expunge.return_value = ("OK", [])
         self.stack.enter_context(patch.object(mail, "connect_mail", return_value=self.connection))
+
+    def test_incomplete_config_logs_each_group_before_pipeline(self):
+        del config.IMAP_HOST
+        self.addCleanup(setattr, config, "IMAP_HOST", CONNECTION["IMAP_HOST"])
+        prelaunch.DELAYED_PUBLISH_FILE.touch()
+        disabled = self.flags / ".newsbot.disabled"
+        disabled.touch()
+        with patch.object(config, "WP_APP_PASSWORD", " "), patch.object(config, "VK_ACCESS_TOKEN", ""), \
+                patch.object(main, "main") as pipeline:
+            self.assertEqual(prelaunch.main(), 1)
+            pipeline.assert_not_called()
+        titles = [("почтовому ящику", "«Почта»"), ("WordPress", "WordPress"), ("VK API", "«API VK»")]
+        self.assertEqual(blocks(self.text()), [
+            {"level":"ERROR", "title":f"Не заполнены параметры подключения к {service}.",
+             "details":[f"Заполните настройки во вкладке {tab}."]} for service, tab in titles])
+        self.assertTrue(prelaunch.DELAYED_PUBLISH_FILE.exists())
+        self.assertTrue(disabled.exists())
+        self.assertFalse(prelaunch.RUNNING_FILE.exists())
+        self.assertTrue(log.has_problems())
+        lock = prelaunch.acquire_process_lock()
+        self.assertIsNotNone(lock)
+        prelaunch.release_process_lock(lock)
 
     def text(self):
         paths = list(self.logs.glob("*.txt"))

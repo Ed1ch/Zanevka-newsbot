@@ -340,11 +340,12 @@ class BatchChecks(unittest.TestCase):
         self.assert_clean()
 
     def test_legacy_script_entry_uses_prelaunch(self):
-        with patch.object(prelaunch, "main") as launch:
-            with self.assertRaises(SystemExit) as exit:
-                runpy.run_path(str(harness.ROOT / "main.py"), run_name="__main__")
-        self.assertIsNone(exit.exception.code)
-        launch.assert_called_once_with()
+        for result in (None, 1):
+            with patch.object(prelaunch, "main", return_value=result) as launch:
+                with self.assertRaises(SystemExit) as exit:
+                    runpy.run_path(str(harness.ROOT / "main.py"), run_name="__main__")
+            self.assertEqual(exit.exception.code, result)
+            launch.assert_called_once_with()
 
     def test_integrity_combinations(self):
         for with_image in (False, True):

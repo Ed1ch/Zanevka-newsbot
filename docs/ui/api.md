@@ -36,6 +36,9 @@ JSON-тела; для мутаций указан обязательный на�
 | POST api/run | `{}` | 202 `{accepted:true}` |
 | GET api/settings | — | `{values,configured_secrets,revision}` |
 | PUT api/settings | `{values:{FIELD:value},revision}` | Безопасное представление настроек |
+| POST api/settings/reset | `{tab,revision}` | Безопасное представление настроек |
+| GET api/cron | — | Свежий снимок schedule |
+| PUT api/cron | `{expression,revision}` | `{schedule,changed}` |
 | PUT api/schedule | `{enabled:boolean}` | Представление schedule |
 | POST api/debug/reset-flags | `{}` | `{reset,deleted,errors}` |
 | GET api/logs/preview | — | Тот же снимок, что history |
@@ -52,9 +55,13 @@ process_state: idle / starting / running / unknown. can_run учитывает �
 
 ### Расписание
 
-schedule: `{platform,enabled,task_state,expression,timezone,detail}`. platform: Unix/cron или Windows/manual. task_state: present, missing, ambiguous, unknown, unsupported. enabled на Unix определяется отсутствием/наличием disabled независимо от task_state; при неизвестном доступе может быть null. Только present и enabled=true подтверждают обнаруженное разрешённое задание, не исправность службы.
+Объект `schedule` содержит `platform` (Unix/cron или Windows/manual), `enabled` по фактическому флагу disabled, `expression`, `task_state`, `service_state`, `editable`, `detail` и отдельную `revision` точных байтов таблицы с учётом её отсутствия. Статус кэшируется на 30 секунд. GET cron перечитывает данные. Возможные состояния задания — present, absent (нет crontab), missing (нет записи), duplicates, ambiguous, frequency, syntax, read_failed, write_failed, unavailable и unsupported. Для загруженной cron.service API распознаёт active и остановку (inactive/failed). Неопределённый ответ даёт unknown.
 
-BotControl читает собственный crontab -l, ищет ровно одну команду абсолютного cron-newsbot.sh (прямой вызов, sh или /bin/sh), возвращает expression и только явно предшествующий CRON_TZ, иначе timezone=null. Кэш 30 секунд; API не меняет задания, системный часовой пояс и службы. PUT schedule меняет flags/.newsbot.disabled и обновляет снимок. Windows/manual не поддерживает эту операцию (400). Флаг не влияет на текущую обработку или ручной запуск.
+PUT cron принимает только выражение из пяти полей и ревизию. В первом поле нужна одна минута 0–59. Остальные поля допускают звёздочку, числа, диапазоны, списки, шаги и трёхбуквенные названия месяцев и дней недели. При невалидном вводе API возвращает 400. Команду `/bin/sh` с абсолютным путём к cron-newsbot.sh определяет сервер. Существующий прямой вызов обёртки, sh и /bin/sh распознаются при точном совпадении пути. При неоднозначности, ошибке безопасного чтения и подтверждённой остановке службы запись блокируется.
+
+API сериализует изменения. При сохранении перечитывает crontab своего пользователя, сверяет ревизию, заменяет первую запись и удаляет её однозначно распознанные дубли. При отсутствии записи добавляет её перед переменными окружения. Остальные строки сохраняются побайтно. После установки через `crontab -` сервер перечитывает таблицу и проверяет полученную ревизию и выражение. Конфликт возвращает 409, ошибка записи — 503. Между последним чтением и установкой возможна гонка с внешним редактором. При ошибке установки повторная запись той же ревизии временно блокируется на период кэша (30 секунд). После отказа клиент перечитывает снимок. Только подтверждённое изменение из формы добавляет запись OK в Newsbot speaking.
+
+PUT schedule меняет только flags/.newsbot.disabled при исправном расписании, затем обновляет снимок. Windows/manual возвращает 400. Ручной запуск по-прежнему учитывает занятость процесса.
 
 ### Debug
 
@@ -74,9 +81,11 @@ Settings разбирает config.py как UTF-8/BOM с отдельными �
 | Секреты | IMAP_PASSWORD, WP_APP_PASSWORD, VK_ACCESS_TOKEN |
 | Целые числа | IMAP_PORT, IMAP_TIMEOUT, IMAP_RETRY_COUNT, IMAP_RETRY_DELAY, WP_API_TIMEOUT, GALLERY_COLUMNS, VK_API_TIMEOUT |
 
-Числа — JSON integer, диапазоны определены INTEGER_FIELDS. Строки до 4096 символов без CR/LF/NUL; URL WordPress HTTP(S), без userinfo/query/fragment; POST_STATUS draft/publish/pending, GALLERY_SIZE thumbnail/medium/large/full, VK_API_VERSION числовая версия вида 5.199. IMAP_OUTPUT_DIR относительный, без родительского обхода; текущий валидатор исключает первые компоненты flags, webui, gpt_context, probe, .git и logs. DEMO_INTERVAL/DEMO_TIMEZONE и LOG_DIR не редактируются формой. Валидатор не исключает все опасные каталоги; правила выбора выделенного каталога — [deployment.md](../operations/deployment.md).
+Числа — JSON integer, диапазоны определены INTEGER_FIELDS. Строки до 4096 символов без CR/LF/NUL; URL WordPress HTTP(S), без userinfo/query/fragment; POST_STATUS draft/publish/pending, GALLERY_SIZE thumbnail/medium/large/full, VK_API_VERSION числовая версия вида 5.199. IMAP_OUTPUT_DIR относительный, без родительского обхода; текущий валидатор исключает первые компоненты flags, webui, gpt_context, probe, .git и logs. LOG_DIR не редактируется формой. Валидатор не исключает все опасные каталоги; правила выбора выделенного каталога — [deployment.md](../operations/deployment.md).
 
 GET возвращает только несекретные values, булевы configured_secrets и revision (SHA-256 точных байтов). PUT принимает изменённые разрешённые значения и revision; пустые/пропущенные секреты сохраняются, *** отвергается. Неизменённые литералы и комментарии сохраняются. Проверка ревизии и повторная проверка файла перед атомарной заменой; конфликт 409, ошибка записи 503. Настройки действуют со следующего запуска.
+
+POST settings/reset принимает tab (`mail`, `wordpress` или `vk`) и ревизию config.py. Сервер читает config.example.py тем же редактором литералов и атомарно записывает только разрешённые поля вкладки, включая пустые секреты. Обычный PUT проверяет только переданные изменения, поэтому незаполненные настройки после сброса можно восстанавливать поэтапно.
 
 ## История и SSE
 

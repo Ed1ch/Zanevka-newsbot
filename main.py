@@ -1,7 +1,6 @@
 if __name__ == "__main__":
     from prelaunch import main as launch
-    launch()
-    raise SystemExit
+    raise SystemExit(launch())
 
 import html
 import mimetypes
@@ -297,7 +296,7 @@ def process_batch(downloaded, *, defer_if_incomplete, delayed_publish_file):
         log.block("ПУБЛИКАЦИЯ ОТЛОЖЕНА", level="WARNING")
         log.detail("Неполное соответствие картинок и DOCX. Публикация не начиналась.")
         log.detail(f"Возвращено UNSEEN писем: {len(downloaded)}")
-        log.detail("Повторная обработка — при следующем запуске (по расписанию через 2 часа).")
+        log.detail("Повторная обработка — при следующем запуске.")
         return None
 
     log.block(f"ПУБЛИКАЦИЯ ПАРТИИ на {WP_URL} ...")
