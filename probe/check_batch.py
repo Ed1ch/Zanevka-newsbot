@@ -1,6 +1,7 @@
 """Offline batch checks: python probe/check_batch.py. No real mail or WP calls."""
 
 from email.message import EmailMessage
+from html import escape
 from io import BytesIO
 import os
 from pathlib import Path
@@ -29,6 +30,15 @@ def document_bytes(title="Заголовок", text="Содержимое нов
     return stream.getvalue()
 
 
+def fake_docx_html(data):
+    """Faithful plain paragraph/line-break fixture instead of a fixed title."""
+    paragraphs = Document(BytesIO(data)).paragraphs
+    return "".join(
+        "<p>" + escape(paragraph.text).replace("\n", "<br />") + "</p>"
+        for paragraph in paragraphs if paragraph.text.strip()
+    )
+
+
 def email_bytes(attachments=(), text="Материалы для публикации."):
     message = EmailMessage()
     message["Subject"] = "ЗГП"
@@ -38,6 +48,55 @@ def email_bytes(attachments=(), text="Материалы для публикац
     for name, data in attachments:
         message.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
     return message.as_bytes()
+
+
+class DocxParserChecks(unittest.TestCase):
+    def parse(self, title, body, html):
+        with patch.object(news_parser, "convert_docx_to_html", return_value=html):
+            return news_parser.read_docx(document_bytes(title, body))
+
+    def test_title_in_separate_paragraph(self):
+        result = self.parse("Заголовок", "Тело новости.",
+                            "<p><strong>Заголовок</strong></p><p>Тело новости.</p>")
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], "<p>Тело новости.</p>")
+        self.assertEqual(result["excerpt"], "Тело новости.")
+
+    def test_soft_break_in_formatted_paragraph_keeps_body_and_link(self):
+        result = self.parse(
+            "Заголовок\n\nТело новости.\nПодробнее", "",
+            '<p><strong>Заголовок<br /><br />Тело новости.</strong>'
+            '<br /><a href="https://example.invalid/report">Подробнее</a></p>')
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"],
+                         '<p><strong>Тело новости.</strong><br>'
+                         '<a href="https://example.invalid/report">Подробнее</a></p>')
+        self.assertEqual(result["excerpt"], "Тело новости.")
+
+    def test_breaks_inside_title_formatting_keep_unformatted_body(self):
+        result = self.parse("Длинный заголовок\n\nТело новости.", "",
+                            "<p><strong>Длинный\nзаголовок<br /><br />\n</strong>"
+                            "Тело новости.</p>")
+        self.assertEqual(result["title"], "Длинный заголовок")
+        self.assertEqual(result["content"], "<p>Тело новости.</p>")
+
+    def test_leading_blank_lines_and_heading_element(self):
+        result = self.parse("\nЗаголовок", "Тело новости.",
+                            "<p> </p><h1><br />Заголовок</h1><p>Тело новости.</p>")
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], "<p>Тело новости.</p>")
+
+    def test_title_only_reports_filename(self):
+        with patch.object(news_parser, "convert_docx_to_html",
+                          return_value="<p><strong>Заголовок<br /><br /></strong></p>"):
+            with self.assertRaisesRegex(RuntimeError, r"broken\.docx: После title нет текста"):
+                news_parser.build_news(
+                    [{"filename": "broken.docx", "data": document_bytes("Заголовок\n\n", "")}],
+                    [])
+
+    def test_mismatched_title_does_not_remove_unrelated_content(self):
+        with self.assertRaisesRegex(ValueError, "Не удалось сопоставить заголовок"):
+            self.parse("Заголовок", "Тело новости.", "<p>Другой текст.</p>")
 
 
 class BatchChecks(unittest.TestCase):
@@ -59,7 +118,7 @@ class BatchChecks(unittest.TestCase):
             side_effect=lambda _: [(uid, "ЗГП") for uid in sorted(self.box, key=int) if uid not in self.seen]))
         # Exercise real MIME/DOCX parsing and image matching; only Pandoc is substituted.
         self.stack.enter_context(patch.object(news_parser, "convert_docx_to_html",
-            return_value="<p>Заголовок</p><p>Содержимое новости.</p>"))
+            side_effect=fake_docx_html))
         self.posts = self.stack.enter_context(patch.object(main, "create_post",
             side_effect=lambda n: {"id": 100, "link": "https://example.invalid/news/100", "status": "draft"}))
         self.upload = self.stack.enter_context(patch.object(main, "upload_media", return_value={"wp_id": 42}))
