@@ -163,7 +163,10 @@ class LoggingChecks(unittest.TestCase):
                                 for item in batch]} for batch in batches]
         self.stack.enter_context(patch.object(main, "extract_attachments", side_effect=payloads))
         self.stack.enter_context(patch.object(main, "build_news", return_value=[n for b in batches for n in b]))
-        self.stack.enter_context(patch.object(main, "process_images"))
+        def process_fixture_images(news):
+            if news.get("featured_image"):
+                news["featured_media_id"] = 42
+        self.stack.enter_context(patch.object(main, "process_images", side_effect=process_fixture_images))
         self.stack.enter_context(patch.object(main, "extract_vk_links", return_value=[]))
         self.docx_links = self.stack.enter_context(
             patch.object(main, "extract_vk_links_from_docx", return_value=[]))
@@ -360,7 +363,7 @@ class LoggingChecks(unittest.TestCase):
         self.posts.assert_not_called()
         self.assertNotIn('Для форсированной публикации', self.text())
 
-    def test_default_id_cached_per_batch_and_vk_without_preview_skips_only_item(self):
+    def test_default_id_cached_per_batch(self):
         batches = self.prepare_pipeline((2,))
         for news in batches[0]:
             news["featured_image"] = None
@@ -372,17 +375,20 @@ class LoggingChecks(unittest.TestCase):
             self.assertEqual(call.args[0]["featured_media_id"], 77)
             self.assertEqual(call.args[0]["gallery_images"], [])
 
-    def test_vk_without_own_images_needs_preview_no_default_and_next_item_continues(self):
+    def test_vk_without_own_images_warns_and_uses_default(self):
         batches = self.prepare_pipeline((2,))
         for news in batches[0]: news["featured_image"] = None
         self.docx_links.return_value = [{"document":"документ0.docx", "url":"https://vk.ru/wall-1_2"}]
         default = self.stack.enter_context(patch.object(main, "get_default_media_id", return_value=77))
         self.stack.enter_context(patch.object(main, "get_vk_video_from_post", return_value={"player":"https://example.invalid/player"}))
         prelaunch.main()
-        self.posts.assert_called_once()
-        self.assertEqual(self.posts.call_args.args[0]["document_filename"], "документ1.docx")
+        self.assertEqual(self.posts.call_count, 2)
+        self.assertEqual(self.posts.call_args_list[0].args[0]["featured_media_id"], 77)
+        self.assertIn("https://example.invalid/player", self.posts.call_args_list[0].args[0]["vk_embed"])
         default.assert_called_once()
-        self.assertEqual(blocks(self.text())[-1]["level"], "WARNING")
+        parsed = blocks(self.text())
+        self.assertTrue(any(b["level"] == "WARNING" and b["title"] == "ПРЕДУПРЕЖДЕНИЕ VK" for b in parsed))
+        self.assertEqual(parsed[-1]["level"], "OK")
 
     def test_item_failure_continues_and_produces_warning_summary(self):
         self.prepare_pipeline((2,), [RuntimeError("WP fixture failure"),

@@ -254,17 +254,65 @@ class BatchChecks(unittest.TestCase):
         self.assertFalse(prelaunch.DELAYED_PUBLISH_FILE.exists())
         self.assert_clean()
 
-    def test_vk_without_photo_does_not_defer_and_skips_if_preview_missing(self):
+    def test_vk_without_photo_does_not_defer_and_keeps_video_if_preview_missing(self):
         self.add(1, [("Видео.docx", document_bytes(text="https://vk.ru/wall-1_2")),
                      ("Уборка.docx", document_bytes()), ("Уборка.jpg", b"photo")])
         with patch.object(main, "get_vk_video_from_post", return_value={"player": "https://example.invalid/player"}):
             prelaunch.main()
-        self.posts.assert_called_once()
-        self.assertEqual(self.posts.call_args.args[0]["document_filename"], "Уборка.docx")
-        self.default.assert_not_called()
+        self.assertEqual(self.posts.call_count, 2)
+        video, photo = [call.args[0] for call in self.posts.call_args_list]
+        self.assertEqual(video["featured_media_id"], 77)
+        self.assertIn("https://example.invalid/player", video["vk_embed"])
+        self.assertEqual(photo["featured_media_id"], 42)
+        self.default.assert_called_once()
         self.assertFalse(prelaunch.DELAYED_PUBLISH_FILE.exists())
-        self.assertEqual(self.copied, [])  # Partial batch stays SEEN, avoiding automatic reposts.
-        self.assertEqual(self.seen, {"1"})
+        self.assertEqual(self.copied, ["1"])
+        self.assert_clean()
+
+    def test_vk_failure_without_photo_uses_default_and_keeps_own_photo(self):
+        self.add(1, [("Видео.docx", document_bytes(text="https://vk.ru/wall-1_2")),
+                     ("Спорт.docx", document_bytes(text="https://vk.ru/wall-1_3")),
+                     ("Спорт.jpg", b"photo"),
+                     ("Уборка.docx", document_bytes(text="https://vk.ru/wall-1_4"))])
+        with patch.object(main, "get_vk_video_from_post", side_effect=RuntimeError("VK fixture failure")):
+            prelaunch.main()
+        self.assertEqual(self.posts.call_count, 3)
+        for call, media_id in zip(self.posts.call_args_list, [77, 42, 77]):
+            news = call.args[0]
+            self.assertEqual(news["featured_media_id"], media_id)
+            self.assertFalse(news.get("vk_embed"))
+        self.default.assert_called_once()
+        self.assertEqual(self.copied, ["1"])
+        self.assertFalse(prelaunch.DELAYED_PUBLISH_FILE.exists())
+        self.assert_clean()
+
+    def test_vk_preview_download_or_upload_failure_keeps_available_media(self):
+        self.add(1, [("Видео.docx", document_bytes(text="https://vk.ru/wall-1_2")),
+                     ("Спорт.docx", document_bytes(text="https://vk.ru/wall-1_3")),
+                     ("Спорт.jpg", b"photo")])
+        with patch.object(main, "get_vk_video_from_post", return_value={
+                "player": "https://example.invalid/player", "preview": "https://example.invalid/preview"}), \
+             patch.object(main, "download_vk_preview", side_effect=[
+                 RuntimeError("preview download failed"), (b"preview", "image/jpeg", ".jpg")]):
+            self.preview_upload.side_effect = RuntimeError("preview upload failed")
+            prelaunch.main()
+        self.assertEqual(self.posts.call_count, 2)
+        for call, media_id in zip(self.posts.call_args_list, [77, 42]):
+            self.assertEqual(call.args[0]["featured_media_id"], media_id)
+            self.assertIn("https://example.invalid/player", call.args[0]["vk_embed"])
+        self.default.assert_called_once()
+        self.preview_upload.assert_called_once()
+        self.assertEqual(self.copied, ["1"])
+        self.assert_clean()
+
+    def test_vk_fallback_does_not_swallow_log_write_error(self):
+        self.add(1, [("Видео.docx", document_bytes(text="https://vk.ru/wall-1_2"))])
+        with patch.object(main, "process_vk", side_effect=log.LogWriteError("disk fixture failure")):
+            with self.assertRaises(log.LogWriteError):
+                prelaunch.main()
+        self.posts.assert_not_called()
+        self.default.assert_not_called()
+        self.assertEqual(self.copied, [])
         self.assert_clean()
 
     def test_vk_preview_replaces_default_and_docx_link_has_priority(self):
