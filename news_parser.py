@@ -410,6 +410,8 @@ def remove_html_title(html_content, title):
                     break
                 if not len(ancestor) and not (ancestor.text or "").strip():
                     ancestor.drop_tag()
+            if block.text:
+                block.text = block.text.lstrip()
             if not len(block) and not (block.text or "").strip():
                 root.remove(block)
 
