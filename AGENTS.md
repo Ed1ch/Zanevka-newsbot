@@ -68,6 +68,8 @@ Identify affected modules, interfaces and regression risks. Do not modify code y
 
 Before PATCH, identify the target Git branch and verify that the requested changes are authorized for that branch. If the target branch is unclear, ask before modifying repository files.
 
+When drafting a task specification for Codex, follow the test allocation in [trial-run.md](docs/operations/trial-run.md). Assign targeted development checks to Codex and applicable full regression to GitHub Actions; do not require Codex to duplicate that CI suite. State any justified exceptions in the task.
+
 ### PATCH
 
 Make the smallest change that solves the task. Do not perform unrelated refactoring.

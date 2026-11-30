@@ -1,3 +1,4 @@
+# Local Markdown file targets only; no external HTTP requests.
 name: Documentation checks
 on:
   push:
