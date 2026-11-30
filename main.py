@@ -99,12 +99,11 @@ def process_vk(
             f'allowfullscreen></iframe>'
         )
         log.detail(f"VIDEO URL: {player}")
-
     preview = vk_data.get("preview")
 
     if not preview:
-        if not news.get("featured_image"):
-            raise RuntimeError("VK не вернул preview для новости без картинок.")
+        if force_preview_as_featured or not news.get("featured_image"):
+            raise RuntimeError("VK не вернул preview для новости.")
         return
 
     use_preview = (
@@ -328,20 +327,19 @@ def process_batch(downloaded, *, defer_if_incomplete, delayed_publish_file):
             if vk_info:
                 try:
                     process_vk(news, vk_info, force_preview_as_featured)
+                    if not news.get("vk_embed"):
+                        log.block("VK не вернул ссылку на проигрыватель.", level="WARNING")
+                        log.news_started(number, news["title"], continued=True)
                 except log.LogWriteError:
                     raise
                 except Exception as error:
-                    if not news.get("featured_image"):
-                        raise
                     log.problem("ПРЕДУПРЕЖДЕНИЕ VK", error)
-                    log.detail("Новость будет опубликована без VK-видео/preview.")
+                    log.detail("Продолжаем публикацию с доступными медиа.")
                     # Resume with a new INFO header so the continuation does not
                     # accidentally inherit WARNING in the future API reader.
                     log.news_started(number, news["title"], continued=True)
 
-            if vk_info and not news.get("featured_image") and not news.get("featured_media_id"):
-                raise RuntimeError("Для новости с VK не получено изображение preview.")
-            if not news.get("featured_image") and not vk_info:
+            if not news.get("featured_media_id"):
                 if default_media_id is None:
                     default_media_id = get_default_media_id()
                 news["featured_media_id"] = default_media_id
