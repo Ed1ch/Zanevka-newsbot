@@ -1,0 +1,49 @@
+name: Regression checks
+on:
+  push:
+    paths:
+      - '**.py'
+      - '**.js'
+      - '**.sh'
+      - 'webui/**'
+      - 'probe/**'
+      - 'requirements.txt'
+      - '.github/workflows/checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+          python -m pip install -r requirements.txt
+      - name: Syntax
+        run: |
+          python -m compileall -q *.py probe
+          sh -n cron-newsbot.sh
+          for file in webui/index_files/*.js; do
+            node --check "$file" || exit 1
+          done
+      - name: Batch
+        run: python probe/check_batch.py
+      - name: Logging
+        run: python probe/check_logging.py
+      - name: API
+        run: python probe/check_webui_api.py
