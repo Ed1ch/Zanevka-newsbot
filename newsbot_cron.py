@@ -47,28 +47,22 @@ def expression(value):
         raise CronError("frequency" if re.fullmatch(r"[0-9*/,\-]+", fields[0]) else "syntax")
     for field, low, high, names in zip(fields[1:], (0, 1, 1, 0), (23, 31, 12, 7),
                                        ([], [], MONTHS, DAYS)):
-        for part in field.lower().split(","):
-            match = re.fullmatch(r"(\*|[a-z0-9]+(?:-[a-z0-9]+)?)(?:/([0-9]+))?", part)
+        if field.lower() in names:
+            continue
+        for part in field.split(","):
+            match = re.fullmatch(r"(\*|[0-9]+(?:-[0-9]+)?)(?:/([0-9]+))?", part)
             if not match:
                 raise CronError("syntax")
             if match[2] and (not match[2].strip("0") or
                              (match[1] != "*" and "-" not in match[1])):
                 raise CronError("syntax")
             if match[1] == "*":
+                if "," in field:
+                    raise CronError("syntax")
                 continue
             ends = match[1].split("-")
-            numbers = []
-            for end in ends:
-                if end.isdigit():
-                    number = field_number(end)
-                elif end in names:
-                    number = low + names.index(end)
-                else:
-                    raise CronError("syntax")
-                if not low <= number <= high:
-                    raise CronError("syntax")
-                numbers.append(number)
-            if numbers[0] > numbers[-1]:
+            first, last = field_number(ends[0]), field_number(ends[-1])
+            if not low <= first <= last <= high:
                 raise CronError("syntax")
     return " ".join(fields)
 
@@ -127,25 +121,40 @@ class Table:
         task = re.compile(r"(?:(?:/bin/)?sh[ \t]+)?(?:" + "|".join(map(re.escape, literals)) + ")")
         zone = ""
         env_jobs = set()
+        project_vars = set()
+        # These signals can block a write. Only the exact wrapper above authorizes replacement.
+        project_path = re.compile(r"(?:^|[\s=;&|()<>])" + re.escape(str(root)) + r"(?=$|[/\s;&|()<>%])")
         targets = ("cron-newsbot.sh", str(root / "prelaunch.py"), str(root / "main.py"))
         for index, line in enumerate(self.lines):
             text = line.decode(errors="replace").strip(" \t")
             if not text or text.startswith("#"):
                 continue
-            env = re.fullmatch(r"([A-Za-z_]\w*)[ \t]*=[ \t]*(.*)", text)
-            if env:
-                if env[1] == "CRON_TZ":
-                    zone = env[2].strip().strip("\"'")
-                if any(target in env[2] for target in targets):
-                    env_jobs.add(env[1])
-                else:
-                    env_jobs.discard(env[1])
-                continue
-            # References through an environment variable, direct launcher or
-            # shell quoting can identify a possible job, never a safe match.
             literal_text = re.sub(r"""['"\\]""", "", text)
             refs = re.findall(r"\$\{?([A-Za-z_]\w*)", text)
-            if not any(target in literal_text or target in text for target in targets) and env_jobs.isdisjoint(refs):
+            in_project = (project_path.search(literal_text) or "HOME" in project_vars
+                          or not project_vars.isdisjoint(refs))
+            relative_launcher = in_project and any(
+                not token.startswith("/") and token.rsplit("/", 1)[-1] in {"prelaunch.py", "main.py"}
+                for token in re.split(r"[\s=;&|()<>%]+", literal_text)
+            )
+            possible_job = (any(target in literal_text or target in text for target in targets)
+                            or relative_launcher
+                            or not env_jobs.isdisjoint(refs))
+            env = re.fullmatch(r"([A-Za-z_]\w*)[ \t]*=[ \t]*(.*)", text)
+            if env:
+                name, value = env[1], env[2].strip().strip("\"'")
+                if name == "CRON_TZ":
+                    zone = value
+                if value.rstrip("/") == str(root):
+                    project_vars.add(name)
+                else:
+                    project_vars.discard(name)
+                if possible_job:
+                    env_jobs.add(name)
+                else:
+                    env_jobs.discard(name)
+                continue
+            if not possible_job:
                 continue
             fields = re.split(r"[ \t]+", text, maxsplit=5)
             if len(fields) != 6 or not task.fullmatch(fields[5]) or zone:

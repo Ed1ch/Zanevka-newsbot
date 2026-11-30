@@ -325,16 +325,69 @@ class APIChecks(unittest.TestCase):
                 self.assertEqual(schedule["task_state"], state)
                 self.assertTrue(schedule["editable"])
                 self.assertEqual(self.table, raw)
-                result = self.mutation("/api/cron", {"expression":"15 8-18 * * MON-FRI",
+                result = self.mutation("/api/cron", {"expression":"15 8-18 * * 1-5",
                     "revision":schedule["revision"]}, "PUT")
                 self.assertEqual(result.status_code, 200, result.json)
                 self.assertTrue(result.json["changed"])
-                entry = b"15 8-18 * * MON-FRI " + command + b"\n"
+                entry = b"15 8-18 * * 1-5 " + command + b"\n"
                 self.assertEqual(self.table, prefix + entry + between if state == "duplicates" else entry + (raw or b""))
                 self.assertEqual(result.json["schedule"]["task_state"], "present")
-                self.assertFalse(self.mutation("/api/cron", {"expression":"15 8-18 * * MON-FRI",
+                self.assertFalse(self.mutation("/api/cron", {"expression":"15 8-18 * * 1-5",
                     "revision":result.json["schedule"]["revision"]}, "PUT").json["changed"])
         self.assertFalse((self.flags / ".newsbot.disabled").exists())
+
+    def test_relative_launchers_block_creation_and_duplicate_cleanup(self):
+        self.login()
+        canonical = f"0 * * * * /bin/sh {self.root}/cron-newsbot.sh\n".encode()
+        for job in (
+            f"0 * * * * cd {self.root} && .venv/bin/python prelaunch.py",
+            f'@daily cd "{self.root}/"; python3 -u "./main.py"',
+            f"0 * * * * cd {self.root}/logs && python ../prelaunch.py",
+            f'PROJECT="{self.root}"\n0 * * * * cd "$PROJECT" && python ./prelaunch.py',
+            f"HOME={self.root}\n0 * * * * .venv/bin/python main.py",
+        ):
+            for existing in (b"", canonical * 2):
+                with self.subTest(job=job, duplicates=bool(existing)):
+                    before = existing + job.encode() + b"\n"
+                    self.table = before
+                    state = self.client.get("/api/cron").json
+                    self.assertEqual(state["task_state"], "ambiguous")
+                    self.assertFalse(state["editable"])
+                    result = self.mutation("/api/cron", {"revision":state["revision"],
+                                                         "expression":"0 */2 * * *"}, "PUT")
+                    self.assertEqual(result.status_code, 503)
+                    self.assertEqual(result.json["error"]["code"], "ambiguous")
+                    self.assertEqual(self.table, before)
+
+        unrelated = (f"# cd {self.root} && python prelaunch.py\n"
+                     f"0 * * * * cd {self.root}-other && python main.py\n"
+                     f"0 * * * * cd {self.root} && python maintenance.py\n"
+                     f"PROJECT={self.root}\nPROJECT=/elsewhere\n"
+                     '0 * * * * cd "$PROJECT" && python main.py\n').encode()
+        self.table = unrelated
+        state = self.client.get("/api/cron").json
+        self.assertEqual(state["task_state"], "missing")
+        result = self.mutation("/api/cron", {"revision":state["revision"], "expression":"0 * * * *"}, "PUT")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.table, canonical + unrelated)
+
+    def test_documented_vixie_fields(self):
+        self.login()
+        revision = self.client.get("/api/cron").json["revision"]
+        for expr in ("0 0 * jAn sUn", "59 0-23/3,22 1,15 1-12/2 0,2-4,7"):
+            response = self.mutation("/api/cron", {"revision":revision, "expression":expr}, "PUT")
+            self.assertEqual(response.status_code, 200, response.json)
+            revision = response.json["schedule"]["revision"]
+        before = self.table
+        for expr in ("0 0 * JAN-MAR *", "0 0 * JAN,mar *", "0 0 * JAN-3 *",
+                     "0 0 * * MON-FRI", "0 0 * * MON,WED,FRI", "0 0 * * 1,Fri",
+                     "0 0 * * MON/2", "0 0-6 * * 1-FRI/2", "0 4~7 * * *",
+                     "0 0 * * 5#2", "0 0 L * *", "0 * * janitor *", "0 *,1 * * *"):
+            with self.subTest(expr=expr):
+                response = self.mutation("/api/cron", {"revision":revision, "expression":expr}, "PUT")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json["error"]["code"], "syntax")
+                self.assertEqual(self.table, before)
 
     def test_concurrent_edits_require_distinct_revisions(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -361,6 +414,7 @@ class APIChecks(unittest.TestCase):
         for raw, state, allowed in [
             (b"*/30 * * * * " + command, "frequency", True),
             (b"0 24 * * * " + command, "syntax", True),
+            (b"0 8 * * MON-FRI " + command, "syntax", True),
             (b"@daily " + command, "ambiguous", False),
             (b"WRAPPER=" + command + b"\n0 * * * * $WRAPPER", "ambiguous", False),
             (f"0 * * * * python {self.root}/prelaunch.py".encode(), "ambiguous", False),

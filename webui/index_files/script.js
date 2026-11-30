@@ -397,14 +397,18 @@
       const limits = [[0,23,[]], [1,31,[]], [1,12,'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ')],
                       [0,7,'sun mon tue wed thu fri sat'.split(' ')]];
       for (const [index, [low, high, names]] of limits.entries()) {
-        for (const item of fields[index + 1].toLowerCase().split(',')) {
-          const match = /^(\*|[a-z0-9]+(?:-[a-z0-9]+)?)(?:\/(\d+))?$/.exec(item);
+        const field = fields[index + 1];
+        if (names.includes(field.toLowerCase())) continue;
+        for (const item of field.split(',')) {
+          const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(item);
           if (!match) return syntaxMessage;
           if (match[2] && (!/[1-9]/.test(match[2]) ||
               (match[1] !== '*' && !match[1].includes('-')))) return syntaxMessage;
-          if (match[1] === '*') continue;
-          const ends = match[1].split('-').map(end =>
-            /^\d+$/.test(end) ? Number(end) : names.includes(end) ? low + names.indexOf(end) : -1);
+          if (match[1] === '*') {
+            if (field.includes(',')) return syntaxMessage;
+            continue;
+          }
+          const ends = match[1].split('-').map(Number);
           if (ends.some(n => n < low || n > high) || ends[0] > ends[1]) return syntaxMessage;
         }
       }

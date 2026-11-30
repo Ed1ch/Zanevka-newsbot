@@ -138,6 +138,10 @@ def check_cron(page, root, screenshots=None):
         submit(value)
     page.locator("#cron-custom").check()
     assert preset.is_disabled() and expression.input_value() == options[-1]
+    assert page.locator("#panel-cron .cron-help a").get_attribute("href") == (
+        "https://manpages.debian.org/bookworm/cron/crontab.5.en.html")
+    expression.fill("30 8-18/2,20 * jAn mOn")
+    submit("30 8-18/2,20 * jAn mOn")
     expression.fill("15 8-18 * * 1-5")
     with page.expect_response(lambda r: r.url.endswith("/api/status")):
         pass  # Wait for the normal background poll with an unsaved draft.
@@ -164,7 +168,10 @@ def check_cron(page, root, screenshots=None):
     assert expression.input_value() == "0 */2 * * *"
     assert table.read_bytes() == original
     page.locator("#cron-custom").check()
-    for bad, message in [("0,30 * * * *","Минимальный интервал"), ("0 27 * * *","Недопустимый синтаксис")]:
+    for bad, message in [("0,30 * * * *","Минимальный интервал"), ("0 27 * * *","Недопустимый синтаксис"),
+                         ("0 0 * JAN-MAR *","Недопустимый синтаксис"), ("0 0 * * MON,WED,FRI","Недопустимый синтаксис"),
+                         ("0 0 * * MON-FRI","Недопустимый синтаксис"), ("0 0 * 1,FEB *","Недопустимый синтаксис"),
+                         ("0 4~7 * * *","Недопустимый синтаксис")]:
         expression.fill(bad)
         assert message in status.text_content()
         assert page.locator("#schedule-toggle").is_disabled()
