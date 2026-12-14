@@ -50,6 +50,39 @@ def email_bytes(attachments=(), text="Материалы для публикац
     return message.as_bytes()
 
 
+class FilenameMatchingChecks(unittest.TestCase):
+    def test_yo_matching(self):
+        for doc, image, expected in (
+            ("ёлка.docx", "елка2.jpg", True),
+            ("елка.docx", "ёлка3.jpg", True),
+            ("ЁЛКА.docx", "Елка4.jpg", True),
+            ("ёлка.docx", "музей.jpg", False),
+            ("123.docx", "123.jpg", True),
+            ("123.docx", "124.jpg", False),
+        ):
+            with self.subTest(doc=doc, image=image):
+                self.assertEqual(news_parser.names_match(doc, image), expected)
+
+    def test_yo_integrity_and_ambiguity(self):
+        documents = [{"filename": "ёлка.docx"}]
+        images = [{"filename": f"елка{i}.jpg"} for i in range(2, 6)]
+        report = integrity_check.check_integrity(documents, images)
+        self.assertFalse(report["incomplete"])
+        self.assertEqual(report["matches"], [
+            ("ёлка.docx", [image["filename"] for image in images]),
+        ])
+        self.assertEqual(report["unmatched_images"], [])
+        self.assertEqual(report["ambiguous_images"], {})
+        self.assertEqual(report["documents_without_media"], [])
+
+        report = integrity_check.check_integrity(
+            documents + [{"filename": "елка.docx"}], images)
+        self.assertFalse(report["incomplete"])
+        self.assertEqual(report["ambiguous_images"], {
+            image["filename"]: ["ёлка.docx", "елка.docx"] for image in images
+        })
+
+
 class DocxParserChecks(unittest.TestCase):
     def parse(self, title, body, html):
         with patch.object(news_parser, "convert_docx_to_html", return_value=html):

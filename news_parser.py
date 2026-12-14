@@ -36,7 +36,7 @@ def normalize_match_words(filename):
     Правила нормализации изолированы здесь, чтобы их можно было
     расширять по результатам ручного тестирования.
     """
-    base = os.path.splitext(filename)[0].casefold()
+    base = os.path.splitext(filename)[0].casefold().replace("ё", "е")
 
     base = re.sub(r"[_-]+", " ", base)
     base = re.sub(r"\d+", " ", base)
