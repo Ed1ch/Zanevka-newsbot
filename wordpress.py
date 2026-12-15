@@ -92,6 +92,7 @@ def build_post_content(news):
             f'[gallery '
             f'columns="{GALLERY_COLUMNS}" '
             f'size="{GALLERY_SIZE}" '
+            f'link="file" '
             f'ids="{ids}"]'
         )
 
