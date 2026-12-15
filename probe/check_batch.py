@@ -19,6 +19,7 @@ import mail_downloader as mail
 import main
 import news_parser
 import prelaunch
+import wordpress
 
 
 def document_bytes(title="Заголовок", text="Содержимое новости."):
@@ -48,6 +49,29 @@ def email_bytes(attachments=(), text="Материалы для публикац
     for name, data in attachments:
         message.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
     return message.as_bytes()
+
+
+class WordPressGalleryChecks(unittest.TestCase):
+    def test_gallery_links_to_media_files(self):
+        news = {
+            "content": "<p>Body</p>",
+            "gallery_media_ids": [123, 456],
+            "vk_embed": "<iframe></iframe>",
+        }
+        with patch.object(wordpress, "GALLERY_COLUMNS", 4), \
+                patch.object(wordpress, "GALLERY_SIZE", "medium"):
+            self.assertEqual(
+                wordpress.build_post_content(news),
+                '<p>Body</p>\n\n'
+                '[gallery columns="4" size="medium" link="file" ids="123,456"]'
+                '\n\n<iframe></iframe>',
+            )
+
+    def test_no_gallery_without_media(self):
+        self.assertEqual(
+            wordpress.build_post_content({"content": "<p>Body</p>", "gallery_media_ids": []}),
+            "<p>Body</p>",
+        )
 
 
 class FilenameMatchingChecks(unittest.TestCase):
