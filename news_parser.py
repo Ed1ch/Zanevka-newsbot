@@ -4,8 +4,6 @@ import shutil
 import subprocess
 import tempfile
 
-from docx import Document
-from io import BytesIO
 from lxml import html as lxml_html
 
 from eml_parser import save_image
@@ -241,85 +239,6 @@ def html_to_plain_text(html_content):
     return text.strip()
 
 
-def extract_title_and_content(data):
-    """
-    Получает title из первой непустой строки DOCX (Enter или Shift+Enter)
-    и конвертирует документ Pandoc в HTML.
-    """
-
-    document = Document(
-        BytesIO(data)
-    )
-
-    lines = [
-        line.strip()
-        for paragraph in document.paragraphs
-        for line in paragraph.text.splitlines()
-        if line.strip()
-    ]
-
-    if not lines:
-        raise ValueError(
-            "Документ не содержит текста."
-        )
-
-    title = normalize_html_whitespace(lines[0])
-
-    html_content = convert_docx_to_html(data)
-
-    if not html_content:
-        raise ValueError(
-            "Pandoc не вернул HTML."
-        )
-
-    return title, html_content
-
-
-
-    """
-    Упрощённо удаляет HTML-теги для построения excerpt.
-    """
-
-    text = re.sub(
-        r"<br\s*/?>",
-        "\n",
-        html_content,
-        flags=re.IGNORECASE
-    )
-
-    text = re.sub(
-        r"</p\s*>",
-        "\n\n",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    text = re.sub(
-        r"\s+",
-        " ",
-        text
-    )
-
-    # HTML entities
-    import html
-
-    text = html.unescape(text)
-
-    text = re.sub(
-        r"[ \t]+",
-        " ",
-        text
-    )
-
-    text = re.sub(
-        r"\n\s*\n+",
-        "\n\n",
-        text
-    )
-
-    return text.strip()
-
-
 def build_excerpt(html_content):
     """
     Берёт первое предложение из текста статьи.
@@ -344,98 +263,107 @@ def build_excerpt(html_content):
     return plain_content
 
 
+MEDIA_TAGS = ("img", "svg", "math", "object", "iframe", "video", "audio")
+
+
 def _html_line_parts(element):
-    """Текстовые фрагменты и структурные переносы в порядке чтения."""
+    """Сохраняем адрес каждого фрагмента, чтобы удалить только нужную строку."""
     if element.text:
-        yield element.text
+        yield element, "text"
     for child in element:
-        if child.tag == "br":
-            yield child
-        elif child.tag in ("img", "svg", "math", "object", "iframe", "video", "audio"):
-            # Не считать нетекстовое содержимое пустым разделителем.
-            yield "\ufffc"
+        if child.tag == "br" or child.tag in MEDIA_TAGS:
+            yield child, None
         else:
             yield from _html_line_parts(child)
         if child.tail:
-            yield child.tail
+            yield child, "tail"
 
 
-def remove_html_title(html_content, title):
-    """Удаляет первую непустую строку, сохраняя HTML после её границы."""
+def _html_lines(block):
+    fields = []
+    media = []
+    for node, field in _html_line_parts(block):
+        if field:
+            fields.append((node, field))
+        elif node.tag == "br":
+            yield fields, media, node
+            fields, media = [], []
+        else:
+            media.append(node)
+    yield fields, media, None
+
+
+def extract_title_and_content(data):
+    """Выделяет первую текстовую строку и тело из одного результата Pandoc."""
+    html_content = convert_docx_to_html(data)
+    if not html_content.strip():
+        raise ValueError("Документ не содержит текста.")
+
     root = lxml_html.fragment_fromstring(html_content, create_parent="div")
-    if (root.text or "").strip():
-        raise ValueError("Не удалось сопоставить заголовок с HTML.")
-
+    title = None
+    has_body = False
     for block in list(root):
         if block.tag not in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
-            raise ValueError("Не удалось сопоставить заголовок с HTML.")
-
-        parts = []
-        boundary = None
-        for part in _html_line_parts(block):
-            if isinstance(part, str):
-                if boundary is None:
-                    parts.append(part)
-                elif part.strip():
-                    break
-            elif boundary is not None or "".join(parts).strip():
-                # Захватываем также пустые строки между заголовком и телом.
-                boundary = part
-            else:
-                parts.clear()
-
-        first_line = normalize_html_whitespace("".join(parts))
-        if not first_line:
-            root.remove(block)
+            if title:
+                has_body = True
+                break
+            if any(getattr(node, field).strip()
+                   for node, field in _html_line_parts(block) if field):
+                raise ValueError(f"Неподдерживаемый блок заголовка <{block.tag}>.")
             continue
-        if first_line != title:
-            raise ValueError("Не удалось сопоставить заголовок с HTML.")
 
-        if boundary is None:
-            root.remove(block)
-        else:
-            # Удаляем префикс до br, но сохраняем его предков и хвосты:
-            # перенос может быть внутри strong/em/a, продолжающихся в теле.
-            ancestors = list(boundary.iterancestors())
-            node = boundary
-            while node is not block:
+        # Откладываем удаление узлов до конца обхода: br может быть
+        # внутри ссылки или форматирования, продолжающегося в теле.
+        remove = []
+        wrappers = set()
+        for fields, media, boundary in _html_lines(block):
+            text = normalize_html_whitespace("".join(
+                getattr(node, field) for node, field in fields
+            ))
+            if title and (text or media):
+                has_body = True
+                break
+            if not text and media:
+                continue
+            if text:
+                title = text
+            for node, field in fields:
+                wrappers.add(node if field == "text" else node.getparent())
+                setattr(node, field, None)
+            remove.extend(media)
+            if boundary is not None:
+                remove.append(boundary)
+
+        # drop_tree переносит хвост узла к соседу или родителю.
+        for node in reversed(remove):
+            wrappers.add(node.getparent())
+            node.drop_tree()
+        # Убираем лишь опустевшие обёртки удалённых фрагментов.
+        for node in wrappers:
+            while node is not block and not len(node) and not (node.text or "").strip():
                 parent = node.getparent()
-                parent.text = None
-                for sibling in list(parent)[:parent.index(node)]:
-                    parent.remove(sibling)
-                node = parent
-            boundary.drop_tag()
-            for ancestor in ancestors:
-                if ancestor is block:
+                if parent is None:
                     break
-                if not len(ancestor) and not (ancestor.text or "").strip():
-                    ancestor.drop_tag()
-            if block.text:
-                block.text = block.text.lstrip()
-            if not len(block) and not (block.text or "").strip():
-                root.remove(block)
+                node.drop_tag()
+                node = parent
+        if block.text:
+            block.text = block.text.lstrip()
+        if not len(block) and not (block.text or "").strip():
+            root.remove(block)
+        if has_body:
+            break
 
-        return "".join(lxml_html.tostring(child, encoding="unicode") for child in root)
+    if not title:
+        raise ValueError("Документ не содержит текста.")
+    if not has_body:
+        raise ValueError("После title нет текста.")
 
-    raise ValueError("Не удалось сопоставить заголовок с HTML.")
+    return title, "".join(lxml_html.tostring(child, encoding="unicode") for child in root)
 
 
 def read_docx(data):
-    """
-    Возвращает title, HTML и excerpt.
-    """
-
-    title, html_content = extract_title_and_content(
-        data
-    )
-
-    # Удаляем только заголовок, а не весь первый абзац Word.
-    html_content = remove_html_title(html_content, title)
-
-    if not html_content.strip():
-        raise ValueError(
-            "После title нет текста."
-        )
+    """Возвращает title, HTML и excerpt."""
+    title, html_content = extract_title_and_content(data)
 
     # Убираем физические переводы строк
     # и лишние пробелы из HTML.

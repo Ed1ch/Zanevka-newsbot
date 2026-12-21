@@ -1,5 +1,6 @@
 """Offline batch checks: python probe/check_batch.py. No real mail or WP calls."""
 
+from base64 import b64decode
 from email.message import EmailMessage
 from html import escape
 from io import BytesIO
@@ -151,9 +152,72 @@ class DocxParserChecks(unittest.TestCase):
                     [{"filename": "broken.docx", "data": document_bytes("Заголовок\n\n", "")}],
                     [])
 
-    def test_mismatched_title_does_not_remove_unrelated_content(self):
-        with self.assertRaisesRegex(ValueError, "Не удалось сопоставить заголовок"):
-            self.parse("Заголовок", "Тело новости.", "<p>Другой текст.</p>")
+    def test_picture_before_title_with_real_pandoc(self):
+        pixel = b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+            "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        document = Document()
+        paragraph = document.add_paragraph()
+        paragraph.add_run().add_picture(BytesIO(pixel))
+        paragraph.add_run("Салют")
+        document.add_paragraph("Первое предложение. Второе.")
+        stream = BytesIO()
+        document.save(stream)
+        data = stream.getvalue()
+
+        with patch.object(news_parser, "convert_docx_to_html",
+                          wraps=news_parser.convert_docx_to_html) as convert:
+            news, = news_parser.build_news([{"filename": "салют.docx", "data": data}], [])
+        convert.assert_called_once_with(data)
+        self.assertEqual(news["title"], "Салют")
+        self.assertEqual(news["content"], "<p>Первое предложение. Второе.</p>")
+        self.assertEqual(news["excerpt"], "Первое предложение.")
+
+    def test_unsupported_text_before_title_with_real_pandoc(self):
+        for style, tag in (("List Bullet", "ul"), ("List Number", "ol"), ("Quote", "blockquote")):
+            with self.subTest(style=style):
+                document = Document()
+                document.add_paragraph("Настоящий заголовок", style)
+                document.add_paragraph("Первый абзац статьи.")
+                document.add_paragraph("Второй абзац статьи.")
+                stream = BytesIO()
+                document.save(stream)
+                with self.assertRaisesRegex(
+                        RuntimeError, rf"start\.docx: Неподдерживаемый блок заголовка <{tag}>"):
+                    news_parser.build_news([{"filename": "start.docx", "data": stream.getvalue()}], [])
+
+    def test_leading_nontext_figure_is_preserved(self):
+        figure = '<figure><img src="first"></figure>'
+        result = self.parse("Заголовок", "Тело.", figure + "<p>Заголовок</p><p>Тело.</p>")
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], figure + "<p>Тело.</p>")
+
+    def test_leading_media_and_nested_link_survive_title_removal(self):
+        result = self.parse("Исходный текст", "",
+                            '<p><img src="first"></p><p><strong><em>Заголовок<br>'
+                            '<a href="/news">Тело.</a></em></strong></p>')
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], '<p><img src="first"></p>'
+                         '<p><strong><em><a href="/news">Тело.</a></em></strong></p>')
+
+    def test_media_on_separate_lines_is_preserved(self):
+        result = self.parse("", "", '<p><img src="first"><br>Заголовок<br><br>'
+                            '<img src="second"><br>Тело.</p>')
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], '<p><img src="first"><br>'
+                         '<img src="second"><br>Тело.</p>')
+        self.assertEqual(result["excerpt"], "Тело.")
+
+    def test_missing_text_or_body_reports_filename(self):
+        for html, error in (
+            ("", "Документ не содержит текста"),
+            ('<p><img src="first"></p>', "Документ не содержит текста"),
+            ('<p><img src="first"></p><p>Заголовок</p><p><br></p>', "После title нет текста"),
+        ):
+            with self.subTest(html=html), patch.object(
+                    news_parser, "convert_docx_to_html", return_value=html):
+                with self.assertRaisesRegex(RuntimeError, r"broken\.docx: " + error):
+                    news_parser.build_news([{"filename": "broken.docx", "data": b""}], [])
 
 
 class BatchChecks(unittest.TestCase):
