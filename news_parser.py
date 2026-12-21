@@ -307,6 +307,9 @@ def extract_title_and_content(data):
             if title:
                 has_body = True
                 break
+            if any(getattr(node, field).strip()
+                   for node, field in _html_line_parts(block) if field):
+                raise ValueError(f"Неподдерживаемый блок заголовка <{block.tag}>.")
             continue
 
         # Откладываем удаление узлов до конца обхода: br может быть

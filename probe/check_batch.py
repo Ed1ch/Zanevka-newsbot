@@ -173,6 +173,25 @@ class DocxParserChecks(unittest.TestCase):
         self.assertEqual(news["content"], "<p>Первое предложение. Второе.</p>")
         self.assertEqual(news["excerpt"], "Первое предложение.")
 
+    def test_unsupported_text_before_title_with_real_pandoc(self):
+        for style, tag in (("List Bullet", "ul"), ("List Number", "ol"), ("Quote", "blockquote")):
+            with self.subTest(style=style):
+                document = Document()
+                document.add_paragraph("Настоящий заголовок", style)
+                document.add_paragraph("Первый абзац статьи.")
+                document.add_paragraph("Второй абзац статьи.")
+                stream = BytesIO()
+                document.save(stream)
+                with self.assertRaisesRegex(
+                        RuntimeError, rf"start\.docx: Неподдерживаемый блок заголовка <{tag}>"):
+                    news_parser.build_news([{"filename": "start.docx", "data": stream.getvalue()}], [])
+
+    def test_leading_nontext_figure_is_preserved(self):
+        figure = '<figure><img src="first"></figure>'
+        result = self.parse("Заголовок", "Тело.", figure + "<p>Заголовок</p><p>Тело.</p>")
+        self.assertEqual(result["title"], "Заголовок")
+        self.assertEqual(result["content"], figure + "<p>Тело.</p>")
+
     def test_leading_media_and_nested_link_survive_title_removal(self):
         result = self.parse("Исходный текст", "",
                             '<p><img src="first"></p><p><strong><em>Заголовок<br>'
