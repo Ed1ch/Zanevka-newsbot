@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import check_logging as harness
 from docx import Document
 from docx.shared import Cm
+from lxml import etree, html as lxml_html
 import eml_links
 import image_manager
 import integrity_check
@@ -175,6 +176,29 @@ class DocxParserChecks(unittest.TestCase):
         self.assertEqual(news["content"], "<p>Первое предложение. Второе.</p>")
         self.assertEqual(news["excerpt"], "Первое предложение.")
 
+    def test_long_paragraph_and_soft_break_with_real_pandoc(self):
+        line = " ".join(["Длинный абзац с обычными пробелами."] * 8)
+        parsed = news_parser.read_docx(document_bytes(text=line + "\nПродолжение"))
+        paragraph = lxml_html.fragment_fromstring(parsed["content"])
+        self.assertEqual(paragraph.text, line)
+        self.assertEqual([child.tag for child in paragraph], ["br"])
+        self.assertEqual(paragraph[0].tail.strip(), "Продолжение")
+
+    def test_table_title_preserves_columns_with_real_pandoc(self):
+        document = Document()
+        table = document.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Заголовок"
+        table.cell(0, 1).text = "Цена"
+        table.cell(1, 0).text = "Книга"
+        table.cell(1, 1).text = "100"
+        stream = BytesIO()
+        document.save(stream)
+        parsed = news_parser.read_docx(stream.getvalue())
+        self.assertEqual(parsed["title"], "Заголовок")
+        rows = lxml_html.fragment_fromstring(parsed["content"]).xpath(".//tr")
+        self.assertEqual([[cell.text_content().strip() for cell in row] for row in rows],
+                         [["", "Цена"], ["Книга", "100"]])
+
     def test_nested_blocks_with_real_pandoc(self):
         for style in ("List Bullet", "List Number", "Quote", None):
             with self.subTest(style=style):
@@ -260,6 +284,28 @@ class EmailVKChecks(unittest.TestCase):
                     link, = eml_links.extract_vk_links({key: self.url + " — " + label}, self.documents)
                     self.assertEqual(link["document"], "Турнир.docx")
                     self.assertEqual(link["url"], self.url)
+
+    def test_empty_html_alternative_keeps_plain_link(self):
+        data = {"text": self.url + "\nТурнир.docx", "html": "<!DOCTYPE html>"}
+        link, = eml_links.extract_vk_links(data, self.documents)
+        self.assertEqual(link, {"document": "Турнир.docx", "url": self.url, "source": "text/plain"})
+        with patch.object(lxml_html, "fragment_fromstring", side_effect=etree.ParserError("failure")):
+            with self.assertRaisesRegex(etree.ParserError, "failure"):
+                eml_links.extract_vk_links({**data, "html": "<p>Текст</p>"}, self.documents)
+
+    def test_quoted_and_punctuated_exact_labels(self):
+        for suffix, expected in (
+            (" — «Турнир.docx»", "Турнир.docx"),
+            ("\nТурнир.docx.", "Турнир.docx"),
+            (' "Турнир".', "Турнир.docx"),
+            (" “Турнир юниоров.docx”!", "Турнир юниоров.docx"),
+        ):
+            with self.subTest(suffix=suffix):
+                link, = eml_links.extract_vk_links({"text": self.url + suffix}, self.documents)
+                self.assertEqual(link["document"], expected)
+        for suffix in (" «Турнир.docx» завтра.", "\nТурнир.docx.bak.", " «Турнирный»."):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(eml_links.extract_vk_links({"text": self.url + suffix}, self.documents), [])
 
     def test_multiple_pairs_in_one_source(self):
         other = "https://vk.com/wall-3_4"

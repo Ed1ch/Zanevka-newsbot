@@ -138,6 +138,7 @@ def convert_docx_to_html(data):
                 temp_path,
                 "--from=docx",
                 "--to=html",
+                "--wrap=none",
             ],
             capture_output=True,
             text=True,
@@ -270,6 +271,9 @@ def extract_title_and_content(data):
         node.drop_tree()
     for node in wrappers:
         while node is not root and not len(node) and not (node.text or "").strip():
+            # Пустая ячейка сохраняет позицию остальных столбцов.
+            if node.tag in ("th", "td"):
+                break
             parent = node.getparent()
             if parent is None:
                 break

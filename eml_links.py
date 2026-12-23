@@ -4,7 +4,7 @@ import re
 from io import BytesIO
 
 from docx import Document
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 from lxml.html.defs import block_tags
 
 import log
@@ -27,7 +27,13 @@ def html_to_text(value):
     """Сохраняем границы строк и адрес ссылок с подписью вместо URL."""
     if not value.strip():
         return ""
-    root = lxml_html.fragment_fromstring(value, create_parent="div")
+    try:
+        root = lxml_html.fragment_fromstring(value, create_parent="div")
+    except etree.ParserError as error:
+        # lxml не создаёт корневой элемент для одного DOCTYPE.
+        if str(error) == "Document is empty":
+            return ""
+        raise
     for node in root.iterdescendants():
         if node.tag == "a":
             link = VK_WALL_RE.search(node.get("href", ""))
@@ -80,6 +86,14 @@ def _link_labels(text):
                 pending = set()
 
 
+def _unquote_label(label):
+    label = label.rstrip(" .,:;!?…")
+    for left, right in ("«»", "“”", "„“", '""', "''", "‘’"):
+        if label.startswith(left) and label.endswith(right):
+            return label[1:-1].strip()
+    return label
+
+
 def extract_vk_links(email_data, documents):
     """Явная пара: wall-ссылка и подпись на той же или следующей строке."""
     names = {}
@@ -99,6 +113,9 @@ def extract_vk_links(email_data, documents):
     for source, text in sources:
         for urls, label in _link_labels(text):
             label = label.casefold()
+            # Сначала проверяем буквальное имя, включая его собственную пунктуацию.
+            if label not in names:
+                label = _unquote_label(label)
             candidates = names.get(label, set())
             if len(candidates) == 1 and len(urls) == 1:
                 filename, = candidates
