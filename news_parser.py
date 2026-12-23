@@ -3,8 +3,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+from html import escape
+from itertools import chain
 
 from lxml import html as lxml_html
+from lxml.html.defs import block_tags
 
 from eml_parser import save_image
 
@@ -111,19 +114,6 @@ def check_pandoc():
         )
 
 
-def normalize_html_whitespace(html_content):
-    """
-    Убирает физические переводы строк и лишние пробелы
-    из HTML, не изменяя структуру тегов.
-    """
-
-    return re.sub(
-        r"\s+",
-        " ",
-        html_content
-    ).strip()
-
-
 def convert_docx_to_html(data):
     """
     Конвертирует DOCX в HTML через Pandoc.
@@ -175,68 +165,11 @@ def convert_docx_to_html(data):
 
 
 def html_to_plain_text(html_content):
-    """
-    Преобразует HTML в обычный текст для excerpt.
-    """
-
-    import html
-
-    text = html_content
-
-    # Абзацы превращаем в разделители текста.
-    text = re.sub(
-        r"<p\b[^>]*>",
-        "",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    text = re.sub(
-        r"</p\s*>",
-        "\n\n",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    # Переносы строк HTML.
-    text = re.sub(
-        r"<br\s*/?>",
-        "\n",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    # Удаляем остальные HTML-теги.
-    text = re.sub(
-        r"<[^>]+>",
-        "",
-        text
-    )
-
-    # HTML entities: &quot;, &amp;, &nbsp; и т.д.
-    text = html.unescape(text)
-
-    # Неразрывные пробелы превращаем в обычные.
-    text = text.replace(
-        "\xa0",
-        " "
-    )
-
-    # Убираем лишние пробелы.
-    text = re.sub(
-        r"[ \t]+",
-        " ",
-        text
-    )
-
-    # Нормализуем пустые строки.
-    text = re.sub(
-        r"\n\s*\n+",
-        "\n\n",
-        text
-    )
-
-    return text.strip()
+    """Разделяем строки, сохраняя слитное написание внутри inline-тегов."""
+    if not html_content.strip():
+        return ""
+    root = lxml_html.fragment_fromstring(html_content, create_parent="div")
+    return " ".join(text for text, *_ in _html_lines(root) if text)
 
 
 def build_excerpt(html_content):
@@ -263,34 +196,43 @@ def build_excerpt(html_content):
     return plain_content
 
 
-MEDIA_TAGS = ("img", "svg", "math", "object", "iframe", "video", "audio")
+MEDIA_TAGS = {"img", "picture", "svg", "math", "object", "embed", "iframe", "video", "audio"}
+# В lxml ins и del считаются блоками даже внутри слова.
+BLOCK_TAGS = (block_tags - {"ins", "del"}) | {
+    "article", "aside", "details", "figure", "figcaption", "footer", "header",
+    "main", "nav", "section", "summary",
+}
 
 
 def _html_line_parts(element):
-    """Сохраняем адрес каждого фрагмента, чтобы удалить только нужную строку."""
+    """Блоки ограничивают строки с обеих сторон. Хвост относится к родителю."""
     if element.text:
         yield element, "text"
     for child in element:
         if child.tag == "br" or child.tag in MEDIA_TAGS:
             yield child, None
-        else:
+        elif isinstance(child.tag, str):
+            if child.tag in BLOCK_TAGS:
+                yield None, None
             yield from _html_line_parts(child)
+            if child.tag in BLOCK_TAGS:
+                yield None, None
         if child.tail:
             yield child, "tail"
 
 
-def _html_lines(block):
+def _html_lines(root):
     fields = []
     media = []
-    for node, field in _html_line_parts(block):
+    for node, field in chain(_html_line_parts(root), [(None, None)]):
         if field:
             fields.append((node, field))
-        elif node.tag == "br":
-            yield fields, media, node
+        elif node is None or node.tag == "br":
+            text = "".join(getattr(n, key) for n, key in fields)
+            yield " ".join(text.split()), fields, media, node
             fields, media = [], []
         else:
             media.append(node)
-    yield fields, media, None
 
 
 def extract_title_and_content(data):
@@ -301,79 +243,50 @@ def extract_title_and_content(data):
 
     root = lxml_html.fragment_fromstring(html_content, create_parent="div")
     title = None
-    has_body = False
-    for block in list(root):
-        if block.tag not in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
-            if title:
-                has_body = True
-                break
-            if any(getattr(node, field).strip()
-                   for node, field in _html_line_parts(block) if field):
-                raise ValueError(f"Неподдерживаемый блок заголовка <{block.tag}>.")
-            continue
-
-        # Откладываем удаление узлов до конца обхода: br может быть
-        # внутри ссылки или форматирования, продолжающегося в теле.
-        remove = []
-        wrappers = set()
-        for fields, media, boundary in _html_lines(block):
-            text = normalize_html_whitespace("".join(
-                getattr(node, field) for node, field in fields
-            ))
-            if title and (text or media):
-                has_body = True
-                break
-            if not text and media:
-                continue
-            if text:
-                title = text
-            for node, field in fields:
-                wrappers.add(node if field == "text" else node.getparent())
-                setattr(node, field, None)
-            remove.extend(media)
-            if boundary is not None:
-                remove.append(boundary)
-
-        # drop_tree переносит хвост узла к соседу или родителю.
-        for node in reversed(remove):
-            wrappers.add(node.getparent())
-            node.drop_tree()
-        # Убираем лишь опустевшие обёртки удалённых фрагментов.
-        for node in wrappers:
-            while node is not block and not len(node) and not (node.text or "").strip():
-                parent = node.getparent()
-                if parent is None:
-                    break
-                node.drop_tag()
-                node = parent
-        if block.text:
-            block.text = block.text.lstrip()
-        if not len(block) and not (block.text or "").strip():
-            root.remove(block)
-        if has_body:
+    remove = []
+    wrappers = set()
+    for text, fields, media, boundary in _html_lines(root):
+        if title and (text or media):
             break
-
-    if not title:
-        raise ValueError("Документ не содержит текста.")
-    if not has_body:
+        if not text and media:
+            continue
+        if text:
+            title = text
+        for node, field in fields:
+            wrappers.add(node if field == "text" else node.getparent())
+            setattr(node, field, None)
+        remove.extend(media)
+        if boundary is not None:
+            remove.append(boundary)
+    else:
+        if not title:
+            raise ValueError("Документ не содержит текста.")
         raise ValueError("После title нет текста.")
 
-    return title, "".join(lxml_html.tostring(child, encoding="unicode") for child in root)
+    # br может быть внутри ссылки, продолжающейся в теле. Сначала
+    # удаляем фрагменты, затем только опустевшие из-за этого обёртки.
+    for node in reversed(remove):
+        wrappers.add(node.getparent())
+        node.drop_tree()
+    for node in wrappers:
+        while node is not root and not len(node) and not (node.text or "").strip():
+            parent = node.getparent()
+            if parent is None:
+                break
+            node.drop_tree()
+            node = parent
+
+    # Сериализуем также текст на уровне корня с HTML-экранированием.
+    content = escape(root.text or "", quote=False) + "".join(
+        lxml_html.tostring(child, encoding="unicode") for child in root
+    )
+    return title, content
 
 
 def read_docx(data):
     """Возвращает title, HTML и excerpt."""
     title, html_content = extract_title_and_content(data)
-
-    # Убираем физические переводы строк
-    # и лишние пробелы из HTML.
-    html_content = normalize_html_whitespace(
-        html_content
-    )
-
-    excerpt = build_excerpt(
-        html_content
-    )
+    excerpt = build_excerpt(html_content)
 
     return {
         "title": title,
@@ -412,9 +325,17 @@ def natural_image_sort(images):
     )
 
 
-def build_news(documents, images):
+def match_batch_images(documents, images):
+    return {
+        doc["filename"]: find_matching_images(doc["filename"], images)
+        for doc in documents
+    }
+
+
+def build_news(documents, images_by_document):
 
     news_list = []
+    saved = {}
 
     for document in documents:
 
@@ -427,46 +348,12 @@ def build_news(documents, images):
         except Exception as exc:
             raise RuntimeError(f"Ошибка разбора DOCX {doc_filename}: {exc}") from exc
 
-        doc_base = os.path.splitext(
-            doc_filename
-        )[0]
-
-        news_images = find_matching_images(
-            doc_filename,
-            images
-        )
-
-        news_images = natural_image_sort(
-            news_images
-        )
-
-        featured_image = None
-        gallery_images = []
-
-        if len(news_images) == 1:
-
-            featured_image = save_image(
-                news_images[0],
-                doc_base
-            )
-
-        elif len(news_images) > 1:
-
-            featured_image = save_image(
-                news_images[0],
-                doc_base
-            )
-
-            for image in news_images:
-
-                path = save_image(
-                    image,
-                    doc_base
-                )
-
-                gallery_images.append(
-                    path
-                )
+        paths = []
+        for image in natural_image_sort(images_by_document[doc_filename]):
+            filename = image["filename"]
+            if filename not in saved:
+                saved[filename] = save_image(image)
+            paths.append(saved[filename])
 
         news_list.append({
 
@@ -482,14 +369,8 @@ def build_news(documents, images):
             "content":
                 parsed["content"],
 
-            "featured_image":
-                featured_image,
-
-            "gallery_images":
-                gallery_images,
-
-            "gallery_columns":
-                3,
+            "featured_image": paths[0] if paths else None,
+            "gallery_images": paths if len(paths) > 1 else [],
         })
 
     return news_list

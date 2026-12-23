@@ -25,10 +25,12 @@ from mail_downloader import (
 from eml_parser import extract_attachments
 from eml_links import (
     extract_vk_links,
+    resolve_email_links,
     extract_vk_links_from_docx,
 )
 from news_parser import (
     build_news,
+    match_batch_images,
 )
 
 from image_manager import (
@@ -268,19 +270,20 @@ def process_batch(downloaded, *, defer_if_incomplete, delayed_publish_file):
                 seen_names.add(key)
                 target.append(item)
 
-    news_list = build_news(documents, images)
+    images_by_document = match_batch_images(documents, images)
+    news_list = build_news(documents, images_by_document)
     log.detail(f"Новостей собрано в партии: {len(news_list)}")
 
     # Keep email text boundaries: a link in one EML cannot leak into another.
     vk_links = []
     for email_data in emails:
         vk_links.extend(extract_vk_links(email_data, documents))
-    vk_by_document = {item["document"]: item for item in vk_links}
+    vk_by_document = resolve_email_links(vk_links)
     vk_links_from_docx = extract_vk_links_from_docx(documents)
     vk_by_document_from_docx = {item["document"]: item for item in vk_links_from_docx}
-    log.vk_links_report(vk_links, vk_links_from_docx)
+    log.vk_links_report(list(vk_by_document.values()), vk_links_from_docx)
 
-    report = check_integrity(documents, images, set(vk_by_document) | set(vk_by_document_from_docx))
+    report = check_integrity(images_by_document, images, set(vk_by_document) | set(vk_by_document_from_docx))
     log.matching_report(report["matches"], report["unmatched_images"], report["ambiguous_images"])
     if report["documents_without_media"]:
         log.detail("DOCX без картинок и без VK:")

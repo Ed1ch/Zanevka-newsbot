@@ -1,17 +1,13 @@
 """Pure analysis of the batch; no IMAP, log, flag or WordPress operations."""
 
-from news_parser import find_matching_images
 
-
-def check_integrity(documents, images, vk_documents=()):
-    """Use existing matching rules and exempt documents with an associated VK."""
+def check_integrity(images_by_document, images, vk_documents=()):
+    """Report shared matches and exempt documents with an associated VK."""
     matches = []
     matched_by_image = {image["filename"]: [] for image in images}
     documents_without_media = []
     vk_names = {name.casefold() for name in vk_documents}
-    for document in documents:
-        filename = document["filename"]
-        matched = find_matching_images(filename, images)
+    for filename, matched in images_by_document.items():
         matches.append((filename, [image["filename"] for image in matched]))
         for image in matched:
             matched_by_image[image["filename"]].append(filename)

@@ -10,7 +10,7 @@ IMAGE_EXTENSIONS = {
     ".gif",
 }
 
-def save_image(image, doc_base, output_dir="extracted_images"):
+def save_image(image, output_dir="extracted_images"):
     """
     Сохраняет изображение на диск.
 
@@ -19,8 +19,6 @@ def save_image(image, doc_base, output_dir="extracted_images"):
             "filename": "...",
             "data": b"..."
         }
-
-    doc_base используется для формирования имени файла.
     """
 
     os.makedirs(output_dir, exist_ok=True)

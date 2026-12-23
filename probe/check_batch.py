@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import check_logging as harness
 from docx import Document
+from docx.shared import Cm
 import eml_links
 import image_manager
 import integrity_check
@@ -91,7 +92,8 @@ class FilenameMatchingChecks(unittest.TestCase):
     def test_yo_integrity_and_ambiguity(self):
         documents = [{"filename": "ёлка.docx"}]
         images = [{"filename": f"елка{i}.jpg"} for i in range(2, 6)]
-        report = integrity_check.check_integrity(documents, images)
+        report = integrity_check.check_integrity(
+            news_parser.match_batch_images(documents, images), images)
         self.assertFalse(report["incomplete"])
         self.assertEqual(report["matches"], [
             ("ёлка.docx", [image["filename"] for image in images]),
@@ -101,7 +103,7 @@ class FilenameMatchingChecks(unittest.TestCase):
         self.assertEqual(report["documents_without_media"], [])
 
         report = integrity_check.check_integrity(
-            documents + [{"filename": "елка.docx"}], images)
+            news_parser.match_batch_images(documents + [{"filename": "елка.docx"}], images), images)
         self.assertFalse(report["incomplete"])
         self.assertEqual(report["ambiguous_images"], {
             image["filename"]: ["ёлка.docx", "елка.docx"] for image in images
@@ -150,7 +152,7 @@ class DocxParserChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"broken\.docx: После title нет текста"):
                 news_parser.build_news(
                     [{"filename": "broken.docx", "data": document_bytes("Заголовок\n\n", "")}],
-                    [])
+                    {"broken.docx": []})
 
     def test_picture_before_title_with_real_pandoc(self):
         pixel = b64decode(
@@ -167,24 +169,50 @@ class DocxParserChecks(unittest.TestCase):
 
         with patch.object(news_parser, "convert_docx_to_html",
                           wraps=news_parser.convert_docx_to_html) as convert:
-            news, = news_parser.build_news([{"filename": "салют.docx", "data": data}], [])
+            news, = news_parser.build_news([{"filename": "салют.docx", "data": data}], {"салют.docx": []})
         convert.assert_called_once_with(data)
         self.assertEqual(news["title"], "Салют")
         self.assertEqual(news["content"], "<p>Первое предложение. Второе.</p>")
         self.assertEqual(news["excerpt"], "Первое предложение.")
 
-    def test_unsupported_text_before_title_with_real_pandoc(self):
-        for style, tag in (("List Bullet", "ul"), ("List Number", "ol"), ("Quote", "blockquote")):
+    def test_nested_blocks_with_real_pandoc(self):
+        for style in ("List Bullet", "List Number", "Quote", None):
             with self.subTest(style=style):
                 document = Document()
-                document.add_paragraph("Настоящий заголовок", style)
-                document.add_paragraph("Первый абзац статьи.")
-                document.add_paragraph("Второй абзац статьи.")
+                paragraph = document.add_paragraph("Салют 🎉", style)
+                if style is None:
+                    paragraph.paragraph_format.left_indent = Cm(2)
+                paragraph.add_run(" сегодня").bold = True
+                paragraph.add_run().add_break()
+                paragraph.add_run("Первый абзац").italic = True
+                document.add_paragraph("Второй абзац.")
                 stream = BytesIO()
                 document.save(stream)
-                with self.assertRaisesRegex(
-                        RuntimeError, rf"start\.docx: Неподдерживаемый блок заголовка <{tag}>"):
-                    news_parser.build_news([{"filename": "start.docx", "data": stream.getvalue()}], [])
+                parsed = news_parser.read_docx(stream.getvalue())
+                self.assertEqual(parsed["title"], "Салют 🎉 сегодня")
+                self.assertIn("<em>Первый абзац</em>", parsed["content"])
+                self.assertEqual(parsed["excerpt"], "Первый абзац Второй абзац.")
+                if style is None:
+                    self.assertIn("<blockquote>", parsed["content"])
+
+    def test_nested_title_media_spacing_and_excerpt(self):
+        result = self.parse("", "", '<section><ul><li><a href="/news"><img alt="alt">'
+                            'Са<strong>лют</strong>  🎉<img src="title"><br>'
+                            'Первая  часть</a></li><li>Вто<em>рая</em></li></ul>'
+                            '<pre>Три   слова.\n  Далее</pre></section>')
+        self.assertEqual(result["title"], "Салют 🎉")
+        self.assertEqual(result["content"], '<section><ul><li><a href="/news">'
+                         'Первая  часть</a></li><li>Вто<em>рая</em></li></ul>'
+                         '<pre>Три   слова.\n  Далее</pre></section>')
+        self.assertEqual(result["excerpt"], "Первая часть Вторая Три слова.")
+
+    def test_body_requires_text_or_media_after_title(self):
+        with self.assertRaisesRegex(ValueError, "После title"):
+            self.parse("", "", "<div>Тема</div><ul><li><br>&nbsp;<!--пусто--></li></ul>")
+        media = '<figure><img src="photo"></figure>'
+        result = self.parse("", "", "<blockquote>Тема</blockquote>" + media)
+        self.assertEqual(result["content"], media)
+        self.assertEqual(result["excerpt"], "")
 
     def test_leading_nontext_figure_is_preserved(self):
         figure = '<figure><img src="first"></figure>'
@@ -217,7 +245,50 @@ class DocxParserChecks(unittest.TestCase):
             with self.subTest(html=html), patch.object(
                     news_parser, "convert_docx_to_html", return_value=html):
                 with self.assertRaisesRegex(RuntimeError, r"broken\.docx: " + error):
-                    news_parser.build_news([{"filename": "broken.docx", "data": b""}], [])
+                    news_parser.build_news([{"filename": "broken.docx", "data": b""}], {"broken.docx": []})
+
+
+class EmailVKChecks(unittest.TestCase):
+    documents = [{"filename": name} for name in ("Турнир.docx", "Турнир юниоров.docx")]
+    url = "https://vk.ru/wall-1_2"
+
+    def test_mentions_and_explicit_labels(self):
+        for key in ("subject", "text", "html"):
+            for label in ("Турнир", "турнир.DOCX"):
+                with self.subTest(key=key, label=label):
+                    self.assertEqual(eml_links.extract_vk_links({key: label}, self.documents), [])
+                    link, = eml_links.extract_vk_links({key: self.url + " — " + label}, self.documents)
+                    self.assertEqual(link["document"], "Турнир.docx")
+                    self.assertEqual(link["url"], self.url)
+
+    def test_multiple_pairs_in_one_source(self):
+        other = "https://vk.com/wall-3_4"
+        text = f"{self.url}?from=feed Турнир.docx; {other} Турнир юниоров"
+        links = eml_links.extract_vk_links({"text": text}, self.documents)
+        self.assertEqual([(link["document"], link["url"]) for link in links],
+                         [("Турнир.docx", self.url), ("Турнир юниоров.docx", other)])
+
+    def test_html_link_and_longer_name(self):
+        source = f'<p><a href="{self.url}">Турнир <b>юниоров.docx</b></a></p><p>Турнир</p>'
+        link, = eml_links.extract_vk_links({"html": source}, self.documents)
+        self.assertEqual(link["document"], "Турнир юниоров.docx")
+
+    def test_no_distant_or_partial_matches(self):
+        for suffix in ("про Турнир", "Турнирный", "Другое.docx\nТурнир", "Турнир.jpg"):
+            with self.subTest(suffix=suffix):
+                data = {"text": self.url + "\n" + suffix}
+                self.assertEqual(eml_links.extract_vk_links(data, self.documents), [])
+        self.assertEqual(eml_links.extract_vk_links(
+            {"subject": self.url, "text": "Турнир.docx"}, self.documents), [])
+
+    def test_ambiguous_label_warning_and_journal_failure(self):
+        data = {"text": self.url + " Турнир.docx, Турнир юниоров.docx"}
+        with patch.object(log, "block") as warning:
+            self.assertEqual(eml_links.extract_vk_links(data, self.documents), [])
+            warning.assert_called_once()
+            warning.side_effect = log.LogWriteError("disk")
+            with self.assertRaises(log.LogWriteError):
+                eml_links.extract_vk_links(data, self.documents)
 
 
 class BatchChecks(unittest.TestCase):
@@ -280,6 +351,40 @@ class BatchChecks(unittest.TestCase):
         lock = prelaunch.acquire_process_lock()
         self.assertIsNotNone(lock)
         prelaunch.release_process_lock(lock)
+
+    def test_shared_matching_and_single_save_per_image(self):
+        self.add(1, [("Ёлка.docx", document_bytes()), ("Елка.docx", document_bytes())])
+        self.add(2, [("елка10.jpg", b"ten"), ("елка2.jpg", b"two")])
+        with patch.object(news_parser, "names_match", wraps=news_parser.names_match) as match, \
+                patch.object(news_parser, "save_image", wraps=news_parser.save_image) as save:
+            prelaunch.main()
+        self.assertEqual(match.call_count, 4)
+        self.assertEqual(save.call_count, 2)
+        self.assertEqual(self.posts.call_count, 2)
+        for call in self.posts.call_args_list:
+            news = call.args[0]
+            self.assertEqual(news["featured_image"], news["gallery_images"][0])
+            self.assertEqual([Path(p).name for p in news["gallery_images"]], ["елка2.jpg", "елка10.jpg"])
+            self.assertNotIn("gallery_columns", news)
+        self.assert_clean()
+
+    def test_mixed_mentions_conflict_and_single_deferral(self):
+        self.add(1, [("Турнир.docx", document_bytes()), ("Турнир.jpg", b"photo"),
+                     ("Спорт.docx", document_bytes())],
+                 text="Турнир.docx устраиваем завтра.\nhttps://vk.ru/wall-1_2 Спорт")
+        self.add(2, text="https://vk.ru/wall-1_3\nСпорт.docx\nТурнир")
+        with patch.object(main, "process_vk") as vk:
+            prelaunch.main()
+            self.assertTrue(prelaunch.DELAYED_PUBLISH_FILE.exists())
+            self.posts.assert_not_called()
+            self.upload.assert_not_called()
+            self.default.assert_not_called()
+            self.assertIn("Неоднозначная привязка VK", harness.LoggingChecks.text(self))
+            prelaunch.main()
+            vk.assert_not_called()
+        self.assertFalse(prelaunch.DELAYED_PUBLISH_FILE.exists())
+        self.assertEqual([c.args[0]["featured_media_id"] for c in self.posts.call_args_list], [42, 77])
+        self.assert_clean()
 
     def test_docx_and_photo_in_different_emails_share_one_batch(self):
         self.add(1, [("Уборка.docx", document_bytes())])
@@ -462,10 +567,9 @@ class BatchChecks(unittest.TestCase):
     def test_email_text_boundaries_are_preserved(self):
         self.add(1, [("Видео.docx", document_bytes())], text="https://vk.ru/wall-3_4")
         self.add(2, text="Видео.docx")
-        with self.assertRaisesRegex(RuntimeError, "Не удалось сопоставить"):
-            prelaunch.main()
+        prelaunch.main()
         self.posts.assert_not_called()
-        self.assertFalse(prelaunch.DELAYED_PUBLISH_FILE.exists())
+        self.assertTrue(prelaunch.DELAYED_PUBLISH_FILE.exists())
         self.assert_clean()
 
     def test_later_arrival_does_not_extend_snapshot(self):
@@ -579,11 +683,9 @@ class BatchChecks(unittest.TestCase):
         for with_image in (False, True):
             for with_vk in (False, True):
                 with self.subTest(image=with_image, vk=with_vk):
+                    images = [{"filename": "Уборка.jpg"}] if with_image else []
                     report = integrity_check.check_integrity(
-                        [{"filename": "Уборка.docx"}],
-                        [{"filename": "Уборка.jpg"}] if with_image else [],
-                        ["Уборка.docx"] if with_vk else [],
-                    )
+                        {"Уборка.docx": images}, images, ["Уборка.docx"] if with_vk else [])
                     self.assertEqual(report["incomplete"], not with_image and not with_vk)
 
     def test_missing_flags_is_not_accepted_as_unseen(self):
