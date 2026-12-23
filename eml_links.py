@@ -4,11 +4,15 @@ import re
 from io import BytesIO
 
 from docx import Document
+from lxml import etree, html as lxml_html
+from lxml.html.defs import block_tags
+
+import log
 
 
 # Полная VK-ссылка
 VK_WALL_RE = re.compile(
-    r'https?://[^\s<>"\']*wall-?\d+_\d+',
+    r'https?://(?:[\w-]+\.)*vk\.(?:ru|com)/[^\s<>"\']*wall-?\d+_\d+',
     re.IGNORECASE
 )
 
@@ -19,189 +23,108 @@ VK_WALL_FRAGMENT_RE = re.compile(
 )
 
 
-def normalize_name(name):
-    name = html.unescape(name)
-    name = os.path.splitext(name)[0]
-    name = name.strip().lower()
-    name = re.sub(r'\s+', ' ', name)
-    return name
-
-
 def html_to_text(value):
-    value = re.sub(r'<[^>]+>', ' ', value)
-    value = html.unescape(value)
-    value = re.sub(r'\s+', ' ', value)
-    return value.strip()
+    """Сохраняем границы строк и адрес ссылок с подписью вместо URL."""
+    if not value.strip():
+        return ""
+    try:
+        root = lxml_html.fragment_fromstring(value, create_parent="div")
+    except etree.ParserError as error:
+        # lxml не создаёт корневой элемент для одного DOCTYPE.
+        if str(error) == "Document is empty":
+            return ""
+        raise
+    for node in root.iterdescendants():
+        if node.tag == "a":
+            link = VK_WALL_RE.search(node.get("href", ""))
+            if link and not VK_WALL_RE.search(node.text_content()):
+                node.text = link.group() + " " + (node.text or "")
+        if node.tag in block_tags or node.tag == "br":
+            node.text = "\n" + (node.text or "")
+            node.tail = "\n" + (node.tail or "")
+    return root.text_content()
 
 
-def build_search_text(email_data):
-    sources = []
+def resolve_email_links(links):
+    """Несколько разных постов для одного DOCX нельзя выбирать по порядку писем."""
+    by_document = {}
+    for link in links:
+        posts = by_document.setdefault(link["document"], {})
+        post = VK_WALL_FRAGMENT_RE.search(link["url"]).group().lower()
+        posts.setdefault(post, link)
 
-    subject = email_data.get("subject", "")
-    if subject:
-        sources.append({
-            "name": "Subject",
-            "text": subject
-        })
-
-    text = email_data.get("text", "")
-    if text:
-        sources.append({
-            "name": "text/plain",
-            "text": text
-        })
-
-    html_source = email_data.get("html", "")
-    if html_source:
-        sources.append({
-            "name": "text/html",
-            "text": html_to_text(html_source)
-        })
-
-    return sources
+    result = {}
+    for filename, posts in by_document.items():
+        if len(posts) == 1:
+            result[filename] = next(iter(posts.values()))
+        else:
+            log.block(f"Неоднозначная привязка VK: {filename}", level="WARNING")
+    return result
 
 
-def find_vk_links(text):
-    return list(VK_WALL_RE.finditer(text))
-
-
-def find_previous_vk_link(text, position):
-    matches = list(
-        VK_WALL_RE.finditer(
-            text,
-            0,
-            position
-        )
-    )
-
-    if not matches:
-        return None
-
-    return matches[-1]
-
-
-def find_document_occurrences(text, documents):
-    occurrences = []
-
-    normalized_documents = []
-
-    for document in documents:
-        filename = document["filename"]
-        normalized = normalize_name(filename)
-
-        if not normalized:
+def _link_labels(text):
+    """Каждая подпись завершает пару. Не переносим ссылку через посторонний текст."""
+    pending = set()
+    for line in text.splitlines():
+        links = list(VK_WALL_RE.finditer(line))
+        if not links:
+            label = " ".join(line.split())
+            if label and pending:
+                yield pending, label
+                pending = set()
             continue
 
-        normalized_documents.append({
-            "filename": filename,
-            "normalized": normalized,
-        })
+        for index, link in enumerate(links):
+            pending.add(link.group())
+            end = links[index + 1].start() if index + 1 < len(links) else len(line)
+            suffix = line[link.end():end]
+            # Параметры ссылки не входят в идентификатор поста.
+            suffix = re.sub(r"^[?#]\S*", "", suffix)
+            label = " ".join(suffix.split()).strip(" :-–—,;")
+            if label:
+                yield pending, label
+                pending = set()
 
-    # Сначала более длинные имена.
-    # Это защищает от частичного совпадения одного имени
-    # внутри другого.
-    normalized_documents.sort(
-        key=lambda x: len(x["normalized"]),
-        reverse=True
-    )
 
-    for document in normalized_documents:
-        pattern = re.compile(
-            re.escape(document["normalized"]),
-            re.IGNORECASE
-        )
-
-        for match in pattern.finditer(text):
-            occurrences.append({
-                "filename": document["filename"],
-                "normalized": document["normalized"],
-                "start": match.start(),
-                "end": match.end(),
-            })
-
-    return occurrences
+def _unquote_label(label):
+    label = label.rstrip(" .,:;!?…")
+    for left, right in ("«»", "“”", "„“", '""', "''", "‘’"):
+        if label.startswith(left) and label.endswith(right):
+            return label[1:-1].strip()
+    return label
 
 
 def extract_vk_links(email_data, documents):
-    """
-    Старый механизм:
-    ищет VK wall-ссылки в Subject / text/plain / text/html
-    и связывает их с DOCX по ближайшей предыдущей VK-ссылке.
-    """
+    """Явная пара: wall-ссылка и подпись на той же или следующей строке."""
+    names = {}
+    for document in documents:
+        filename = document["filename"]
+        for alias in (filename, os.path.splitext(filename)[0]):
+            key = " ".join(alias.casefold().split())
+            if key:
+                names.setdefault(key, set()).add(filename)
 
-    sources = build_search_text(email_data)
+    sources = (
+        ("Subject", email_data.get("subject", "")),
+        ("text/plain", email_data.get("text", "")),
+        ("text/html", html_to_text(email_data.get("html", ""))),
+    )
+    pairs = {}
+    for source, text in sources:
+        for urls, label in _link_labels(text):
+            label = label.casefold()
+            # Сначала проверяем буквальное имя, включая его собственную пунктуацию.
+            if label not in names:
+                label = _unquote_label(label)
+            candidates = names.get(label, set())
+            if len(candidates) == 1 and len(urls) == 1:
+                filename, = candidates
+                url, = urls
+                pairs[filename, url] = {"document": filename, "url": url, "source": source}
+            elif candidates or sum(part.strip() in names for part in re.split(r"[,;/]", label)) > 1:
+                log.block(f"Неоднозначная привязка VK в {source}", level="WARNING")
 
-    unique_pairs = {}
-    errors = []
-
-    for source in sources:
-        source_name = source["name"]
-        text = source["text"]
-
-        if not text:
-            continue
-
-        occurrences = find_document_occurrences(
-            text,
-            documents
-        )
-
-        for occurrence in occurrences:
-            filename = occurrence["filename"]
-            position = occurrence["start"]
-
-            vk_match = find_previous_vk_link(
-                text,
-                position
-            )
-
-            if vk_match is None:
-                errors.append({
-                    "document": filename,
-                    "source": source_name,
-                    "message": (
-                        f'Найдено имя DOCX "{filename}", '
-                        f'но перед ним не найдена VK wall-ссылка.'
-                    ),
-                })
-                continue
-
-            url = vk_match.group(0)
-
-            key = (
-                filename.lower(),
-                url.lower(),
-            )
-
-            if key not in unique_pairs:
-                unique_pairs[key] = {
-                    "document": filename,
-                    "url": url,
-                    "source": source_name,
-                }
-
-    if errors:
-        lines = [
-            "Не удалось сопоставить все VK-ссылки "
-            "с DOCX."
-        ]
-
-        for error in errors:
-            lines.append(
-                f'\nDOCX: {error["document"]}'
-            )
-            lines.append(
-                f'Источник: {error["source"]}'
-            )
-            lines.append(
-                f'Ошибка: {error["message"]}'
-            )
-
-        raise RuntimeError(
-            "\n".join(lines)
-        )
-
-    return list(unique_pairs.values())
+    return list(pairs.values())
 
 
 def normalize_vk_url(value):

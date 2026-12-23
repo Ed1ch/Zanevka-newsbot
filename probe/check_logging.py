@@ -332,9 +332,9 @@ class LoggingChecks(unittest.TestCase):
             self.assertEqual(reservations, ["25", "26"])
             return payloads.pop(0)
         self.stack.enter_context(patch.object(main, "extract_attachments", side_effect=extract))
-        def build(documents, images):
+        def build(documents, images_by_document):
             self.assertEqual([d["data"] for d in documents], [b"first"])
-            self.assertEqual([i["filename"] for i in images], ["shared.jpg"])
+            self.assertEqual([i["filename"] for i in images_by_document["shared.docx"]], ["shared.jpg"])
             return [{"title":"Shared", "document_filename":"shared.docx", "featured_image":"shared.jpg"}]
         self.stack.enter_context(patch.object(main, "build_news", side_effect=build))
         vk = self.stack.enter_context(patch.object(main, "extract_vk_links", return_value=[]))
